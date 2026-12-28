@@ -1,0 +1,33 @@
+# Build directories (desktop + mobile)
+build/
+build-*/
+cmake-build-*/
+mobile/build/
+mobile/build-*/
+.deps/
+.cache/
+
+# CMake / compiler / plugin build artifacts
+CMakeUserPresets.json
+compile_commands.json
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Local IDE state & scratch files
+.codeblast/
+untitled_*.cpp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

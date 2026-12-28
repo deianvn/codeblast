@@ -1,0 +1,316 @@
+#pragma once
+
+#include "AiAgentView.hpp"
+#include "ArchitectureModel.hpp"
+#include "ArchitectureView.hpp"
+#include "CMakeModel.hpp"
+#include "CompletionEngine.hpp"
+#include "FixPromptBuilder.hpp"
+#include "NativeMenuBar.hpp"
+#include "PluginManager.hpp"
+#include "ProjectModel.hpp"
+#include "RemoteHostBridge.hpp"
+
+#include "kitstate/JobLauncher.hpp"
+#include "kitui/CodeEditor.hpp"
+#include "kitui/DockLayout.hpp"
+#include "kitui/TerminalView.hpp"
+#include "kitui/Theme.hpp"
+#include "kitui/TreeView.hpp"
+#include "kitui/Widgets.hpp"
+
+#include <kit2d/core/Events.hpp>
+#include <kit2d/core/Graphics.hpp>
+
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace codeblast {
+
+struct EditorTab {
+    std::string id;
+    std::string title;
+    std::filesystem::path filePath; // empty for unsaved scratch tabs
+    kitui::CodeEditor editor;
+};
+
+struct TerminalTab {
+    std::string id;
+    std::string title;
+    kitui::TerminalView view;
+};
+
+enum class MainViewMode : std::uint8_t {
+    Architecture = 0, // Primary view: semantic-zoom Architecture & Diff map
+    Code,             // Code editor view (zooming into any function opens here)
+};
+
+struct AppearanceSettings {
+    kitui::ThemePreset themePreset { kitui::ThemePreset::Dark };
+    float codeFontPx { 13.0f };
+    float uiFontPx { 12.0f };
+    float lineHeightMultiplier { 1.20f };
+    std::string fixPromptPrefix { FixPromptBuilder::kDefaultPrefix };
+    float leftPanelWidth { 360.0f };
+    float rightPanelWidth { 380.0f };
+    float bottomPanelHeight { 340.0f };
+};
+
+// AI-first IDE workspace powered by kitstate + kitui + kit2d.
+class IdeApp {
+public:
+    explicit IdeApp(const std::filesystem::path& workspaceRoot);
+    ~IdeApp();
+
+    bool openWorkspace(const std::filesystem::path& workspaceRoot);
+    bool openFile(const std::filesystem::path& path);
+    void openFunctionInCode(const std::filesystem::path& path, std::size_t oneBasedLine);
+    void newScratchTab();
+    bool saveActiveTab();
+    void closeTab(std::size_t index);
+    void triggerBuild();
+    void runCMakeTask(const std::string& taskId);
+    void refreshArchitecture(bool async = true);
+    void refreshArchitectureForRoot(const std::filesystem::path& root, bool async = true);
+
+    void setMainViewMode(MainViewMode mode) noexcept { mainViewMode_ = mode; }
+    MainViewMode mainViewMode() const noexcept { return mainViewMode_; }
+
+    void handleFrame(const kit2d::EventFrame& frame, int logicalW, int logicalH);
+    void render(kit2d::Graphics& g, int logicalW, int logicalH);
+    kit2d::SystemCursor desiredCursor() const noexcept {
+        if (openModalOpen_ || settingsModalOpen_ || fixPromptModalOpen_ || remoteModalOpen_ || contextMenuOpen_ || !openMenuId_.empty()) {
+            return kit2d::SystemCursor::Default;
+        }
+        return dock_.desiredCursor();
+    }
+
+    bool isOpenProjectModalOpen() const noexcept { return openModalOpen_; }
+    void openProjectModal();
+    void closeProjectModal();
+
+    bool isSettingsModalOpen() const noexcept { return settingsModalOpen_; }
+    void openSettingsModal();
+    void closeSettingsModal();
+    const std::string& openMenuId() const noexcept { return openMenuId_; }
+    bool executeMenuAction(const std::string& actionId);
+    bool isRemoteModalOpen() const noexcept { return remoteModalOpen_; }
+    void openRemoteModal();
+    void closeRemoteModal();
+    RemoteHostBridge& remoteBridge() noexcept { return remoteBridge_; }
+    void syncRemoteSnapshot();
+    void processRemoteActions();
+    bool isFixPromptModalOpen() const noexcept { return fixPromptModalOpen_; }
+    const std::string& activeFixPrompt() const noexcept { return activeFixPrompt_; }
+    void openFixPromptForTarget(const FixTarget& target, const std::vector<std::string>& fileLines);
+    void closeFixPromptModal();
+    const std::vector<PluginDiagnostic>& activePluginDiagnostics() const noexcept { return activePluginDiagnostics_; }
+    const std::vector<std::unique_ptr<AiAgentView>>& aiAgentViews() const noexcept { return aiAgentViews_; }
+    AiAgentView* findAiAgentView(std::string_view agentId) noexcept;
+    bool sendPromptToAiAgent(std::string_view agentId, const std::string& prompt);
+    const AppearanceSettings& appearanceSettings() const noexcept { return appearance_; }
+    void applyAppearanceSettings(const AppearanceSettings& settings, bool persist = true);
+    bool saveAppearanceSettings(const std::filesystem::path& path) const;
+    bool loadAppearanceSettings(const std::filesystem::path& path);
+    const kitui::Theme& theme() const noexcept { return theme_; }
+
+    kitui::DockLayout& dock() noexcept { return dock_; }
+    kitui::TerminalView& terminal() noexcept;
+    std::size_t newTerminalTab(const std::string& customTitle = "");
+    void closeTerminalTab(std::size_t index);
+    std::size_t terminalTabCount() const noexcept { return terminalTabs_.size(); }
+    std::size_t activeTerminalIndex() const noexcept { return activeTerminalIndex_; }
+    void setActiveTerminalIndex(std::size_t index) noexcept;
+    const CMakeModel& cmakeModel() const noexcept { return cmake_; }
+    const PluginManager& pluginManager() const noexcept { return plugins_; }
+    ArchitectureView& architectureView() noexcept { return archView_; }
+    bool isTerminalFocused() const noexcept { return terminalFocused_; }
+    void setTerminalFocused(bool focused) noexcept { terminalFocused_ = focused; }
+    const std::vector<std::unique_ptr<EditorTab>>& tabs() const noexcept { return tabs_; }
+    EditorTab* activeTab() noexcept;
+    const std::string& statusMessage() const noexcept { return statusMessage_; }
+
+private:
+    struct ToolbarBtn {
+        std::string id;
+        std::string label;
+        kitui::ButtonVariant variant { kitui::ButtonVariant::Secondary };
+        kitui::RectF bounds {};
+    };
+
+    void wireEditorCompletion(kitui::CodeEditor& editor);
+    void refreshActiveTabDiagnostics();
+    void refreshProjectTree();
+    void refreshOutlineTree();
+    void refreshCMakeTree();
+    void runBuildCommand(const std::string& label, const std::string& command);
+    void renderTopBar(kit2d::Graphics& g, kitui::RectF bar);
+    void renderMenuDropdown(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleMenuBarFrame(kit2d::EventFrame const& frame, kitui::RectF menuBar);
+    void renderCenterWorkspace(kit2d::Graphics& g, kitui::RectF area);
+    void renderPanelContent(kit2d::Graphics& g, const std::string& panelId, kitui::RectF content);
+    void renderStatusBar(kit2d::Graphics& g, kitui::RectF bar);
+    void renderOpenProjectModal(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleOpenProjectModal(const kit2d::EventFrame& frame);
+    void renderSettingsModal(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleSettingsModal(const kit2d::EventFrame& frame);
+    void renderContextMenu(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleContextMenu(const kit2d::EventFrame& frame);
+    void renderFixPromptModal(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleFixPromptModal(const kit2d::EventFrame& frame);
+    void renderRemoteModal(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleRemoteModal(const kit2d::EventFrame& frame);
+    void openContextMenuForFix(float x, float y, const FixTarget& target, std::vector<std::string> fileLines);
+    std::filesystem::path defaultAppearanceConfigPath() const;
+
+    bool handleTopBarClick(float x, float y);
+    bool handlePanelFrame(const std::string& panelId, kitui::RectF content, const kit2d::EventFrame& frame);
+
+    kitui::Theme theme_;
+    AppearanceSettings appearance_;
+    kitui::DockLayout dock_;
+    ProjectModel project_;
+    CMakeModel cmake_;
+    CompletionEngine completion_;
+    PluginManager plugins_;
+    ArchitectureView archView_;
+    MainViewMode mainViewMode_ { MainViewMode::Architecture };
+    std::mutex pendingArchMutex_;
+    std::optional<ArchitectureGraph> pendingArchGraph_;
+    std::optional<ArchitectureGraph> parentWorkspaceGraph_;
+    std::filesystem::path activeArchRoot_;
+
+    kitui::TreeView projectTree_;
+    kitui::RectF projectFlattenBtnRect_ {};
+    kitui::TreeView outlineTree_;
+    kitui::TreeView cmakeTree_;
+    std::vector<std::unique_ptr<TerminalTab>> terminalTabs_;
+    std::size_t activeTerminalIndex_ { 0 };
+    int terminalCounter_ { 1 };
+    std::vector<kitui::RectF> termTabRects_;
+    std::vector<kitui::RectF> termTabCloseRects_;
+    kitui::RectF termNewBtnRect_ {};
+    bool terminalFocused_ { true }; // AI-first: AI Terminal ready for input by default
+    std::vector<std::unique_ptr<AiAgentView>> aiAgentViews_;
+    std::string focusedAiPanelId_;
+    std::vector<OutlineSymbol> currentOutline_;
+
+    std::vector<std::unique_ptr<EditorTab>> tabs_;
+    std::size_t activeTabIndex_ { 0 };
+    int scratchCounter_ { 1 };
+
+    std::vector<ToolbarBtn> toolbarButtons_;
+    struct MenuItemDef {
+        std::string id;
+        std::string label;
+        std::string shortcut;
+        bool separator { false };
+        std::vector<MenuItemDef> submenu {};
+    };
+    struct TopMenuDef {
+        std::string id;
+        std::string label;
+        kitui::RectF bounds {};
+        std::vector<MenuItemDef> items;
+    };
+    std::vector<TopMenuDef> menus_;
+    NativeMenuBar nativeMenuBar_;
+    bool usingNativeMenuBar_ { false };
+    bool nativeMenuAttempted_ { false };
+    void syncNativeMenuBarIfAvailable();
+    std::string openMenuId_;
+    kitui::RectF openMenuDropdownRect_ {};
+    std::string hoveredMenuItemId_;
+    std::string openSubmenuId_;
+    kitui::RectF openSubmenuRect_ {};
+    std::string hoveredSubmenuItemId_;
+    std::vector<kitui::RectF> tabRects_;
+    std::vector<kitui::RectF> tabCloseRects_;
+    kitui::RectF editorRect_ {};
+
+    // Find bar state
+    bool findBarOpen_ { false };
+    kitui::TextInputState findInput_;
+    kitui::RectF findBarRect_ {};
+
+    // Open Project modal state
+    struct ProjectCandidate {
+        std::filesystem::path path;
+        std::string name;
+        std::string badge; // "CMK", "GIT", "DIR"
+        kitui::RectF rect {};
+    };
+    bool openModalOpen_ { false };
+    kitui::TextInputState openPathInput_;
+    std::vector<ProjectCandidate> projectCandidates_;
+    kitui::RectF openModalRect_ {};
+    kitui::RectF openPathRect_ {};
+    kitui::RectF openConfirmBtnRect_ {};
+    kitui::RectF openCancelBtnRect_ {};
+
+    // Appearance Settings modal state
+    struct SettingsActionRect {
+        std::string id;
+        kitui::RectF rect {};
+    };
+    bool settingsModalOpen_ { false };
+    kitui::RectF settingsModalRect_ {};
+    kitui::RectF settingsResetBtnRect_ {};
+    kitui::RectF settingsCloseBtnRect_ {};
+    kitui::RectF settingsPrefixRect_ {};
+    kitui::TextInputState settingsPrefixInput_;
+    std::vector<SettingsActionRect> settingsActionRects_;
+    std::vector<SettingsActionRect> statusAgentPillRects_;
+    std::vector<SettingsActionRect> openMenuItemRects_;
+    std::vector<SettingsActionRect> openSubmenuItemRects_;
+    kitui::CodeEditor previewEditor_;
+
+    // Right-click Context Menu & Fix Prompt Modal state
+    bool contextMenuOpen_ { false };
+    float contextMenuX_ { 0.0f };
+    float contextMenuY_ { 0.0f };
+    kitui::RectF contextMenuRect_ {};
+    std::vector<SettingsActionRect> contextMenuItems_;
+    FixTarget pendingFixTarget_;
+    std::vector<std::string> pendingFixFileLines_;
+
+    bool fixPromptModalOpen_ { false };
+    std::string activeFixPrompt_;
+    kitui::CodeEditor fixPromptViewer_;
+    kitui::RectF fixPromptModalRect_ {};
+    kitui::RectF fixPromptCopyBtnRect_ {};
+    kitui::RectF fixPromptSendAiBtnRect_ {};
+    kitui::RectF fixPromptEditPrefixBtnRect_ {};
+    kitui::RectF fixPromptCloseBtnRect_ {};
+    std::vector<SettingsActionRect> fixPromptAgentBtnRects_;
+
+    std::vector<PluginDiagnostic> activePluginDiagnostics_;
+
+    // KitRemote Phone Bridge & Pairing Modal
+    RemoteHostBridge remoteBridge_;
+    std::string remoteSelectedAgentId_ { "ai_antigravity" };
+    std::string remoteInspectedFile_;
+    std::vector<std::string> remoteInspectedLines_;
+    bool remoteModalOpen_ { false };
+    kitui::RectF remoteModalRect_ {};
+    kitui::RectF remoteToggleBtnRect_ {};
+    kitui::RectF remoteNewPinBtnRect_ {};
+    kitui::RectF remoteCopyUriBtnRect_ {};
+    kitui::RectF remoteCloseBtnRect_ {};
+
+    // Async Build / Problems output (via kitstate::JobLauncher)
+    kitstate::JobLauncher buildJobs_;
+    mutable std::mutex outputMutex_;
+    std::vector<std::string> outputLines_;
+    std::vector<ParsedDiagnostic> diagnostics_;
+    bool buildRunning_ { false };
+    kitui::SmoothScroll outputScrollY_;
+
+    std::string statusMessage_ { "Ready  |  Ctrl+Space: Autocomplete  |  Click [L>B] to re-dock panels" };
+    bool ctrlHeld_ { false };
+};
+
+} // namespace codeblast
