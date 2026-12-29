@@ -6,16 +6,23 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace codeblast {
 
+struct ProjectGitSnapshot {
+    std::unordered_map<std::string, char> fileStatus;
+    std::unordered_set<std::string> dirtyDirs;
+    std::unordered_map<std::string, int> repoUnpushedCounts;
+};
+
 class ProjectModel {
 public:
     ProjectModel() = default;
 
-    void setRoot(const std::filesystem::path& rootDir);
+    void setRoot(const std::filesystem::path& rootDir, bool refreshGit = true);
     const std::filesystem::path& root() const noexcept { return root_; }
 
     void toggleExpanded(const std::string& dirPath);
@@ -23,6 +30,15 @@ public:
 
     void setFlattenPackages(bool enabled) noexcept { flattenPackages_ = enabled; }
     bool flattenPackages() const noexcept { return flattenPackages_; }
+
+    // Computes uncommitted file status and unpushed commit counts for git repos in `rootDir`.
+    // Thread-safe static helper suitable for background threads.
+    static ProjectGitSnapshot computeGitSnapshot(const std::filesystem::path& rootDir);
+    void applyGitSnapshot(ProjectGitSnapshot snapshot);
+    void refreshGitStatus();
+    char gitFileStatus(const std::filesystem::path& path) const;
+    bool dirHasUncommittedChanges(const std::filesystem::path& dir) const;
+    int repoUnpushedCount(const std::filesystem::path& repoRoot) const;
 
     // Builds the flattened visible TreeView nodes for the project directory.
     std::vector<kitui::TreeNode> buildTreeNodes(int maxDepth = 64) const;
@@ -34,6 +50,12 @@ public:
     static bool writeTextFile(const std::filesystem::path& path, const std::string& content);
 
 private:
+    static void scanGitRepo(
+        const std::filesystem::path& repoRoot,
+        const std::filesystem::path& workspaceRoot,
+        ProjectGitSnapshot& out
+    );
+    void applyGitDecoration(kitui::TreeNode& node, const std::filesystem::path& nodePath) const;
     void appendDirNodes(
         const std::filesystem::path& dir,
         int depth,
@@ -44,6 +66,7 @@ private:
     std::filesystem::path root_;
     std::unordered_set<std::string> expandedDirs_;
     bool flattenPackages_ { true };
+    ProjectGitSnapshot gitSnapshot_;
 };
 
 } // namespace codeblast

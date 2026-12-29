@@ -25,6 +25,13 @@ struct PluginDiagnostic {
     std::string pluginName;
 };
 
+struct PluginFileTemplate {
+    std::string languageId;
+    std::string id;
+    std::string label;
+    std::string defaultExt;
+};
+
 struct LoadedPlugin {
     std::filesystem::path libraryPath;
     void* nativeHandle { nullptr };
@@ -54,10 +61,19 @@ public:
     const CodeBlastLanguagePlugin* findLanguagePluginById(std::string_view languageId) const noexcept;
     const CodeBlastLanguagePlugin* findLanguagePluginForFile(const std::filesystem::path& path) const noexcept;
 
-    // Invokes a language plugin's highlighter, returning `kitui::TextStyleSpan`s.
+    // Invokes a language plugin's highlighter, mapping semantic token roles to the active theme palette.
     std::vector<kitui::TextStyleSpan> highlightLine(
         const CodeBlastLanguagePlugin& plugin,
-        std::string_view line
+        std::string_view line,
+        const kitui::SyntaxPalette& palette = {}
+    ) const;
+
+    // Buffer-aware semantic highlighter: gives the plugin full file context to recognize declared types & block comments.
+    std::vector<kitui::TextStyleSpan> highlightLineInContext(
+        const CodeBlastLanguagePlugin& plugin,
+        const std::vector<std::string>& lines,
+        std::size_t lineIndex,
+        const kitui::SyntaxPalette& palette = {}
     ) const;
 
     // Invokes a language plugin's smart double-click selector.
@@ -96,6 +112,14 @@ public:
     // Returns all dynamically loaded AI Agent integration plugins (e.g. Antigravity, Codex).
     std::vector<const CodeBlastAiAgentPlugin*> aiAgentPlugins() const;
     const CodeBlastAiAgentPlugin* findAiAgentPluginById(std::string_view agentId) const noexcept;
+
+    // Returns plugin-provided file creation templates prioritized for languages detected in `dir`.
+    std::vector<PluginFileTemplate> fileTemplatesForDirectory(const std::filesystem::path& dir) const;
+    std::optional<std::filesystem::path> generateFileFromTemplate(
+        std::string_view templateId,
+        std::string_view symbolName,
+        const std::filesystem::path& targetDir
+    ) const;
 
 private:
     std::vector<LoadedPlugin> plugins_;

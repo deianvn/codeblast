@@ -137,25 +137,75 @@ const CodeBlastLanguagePlugin* PluginManager::findLanguagePluginForFile(const st
     return nullptr;
 }
 
+namespace {
+
+kit2d::Color resolveTokenColor(const CodeBlastStyleSpan& s, const kitui::SyntaxPalette& pal) noexcept {
+    switch (s.tokenKind) {
+    case CODEBLAST_TOKEN_PLAIN:        return pal.plain;
+    case CODEBLAST_TOKEN_KEYWORD:      return pal.keyword;
+    case CODEBLAST_TOKEN_TYPE:         return pal.type;
+    case CODEBLAST_TOKEN_FUNCTION:     return pal.function;
+    case CODEBLAST_TOKEN_STRING:       return pal.stringLit;
+    case CODEBLAST_TOKEN_COMMENT:      return pal.comment;
+    case CODEBLAST_TOKEN_NUMBER:       return pal.number;
+    case CODEBLAST_TOKEN_PREPROCESSOR: return pal.preprocessor;
+    case CODEBLAST_TOKEN_NAMESPACE:    return pal.namespaceSym;
+    case CODEBLAST_TOKEN_PROPERTY:     return pal.property;
+    case CODEBLAST_TOKEN_CONSTANT:     return pal.constant;
+    case CODEBLAST_TOKEN_OPERATOR:     return pal.operatorTok;
+    case CODEBLAST_TOKEN_CUSTOM:
+    default:                           return kit2d::Color { s.r, s.g, s.b, s.a };
+    }
+}
+
+struct StyleEmitCtx {
+    std::vector<kitui::TextStyleSpan>* out;
+    const kitui::SyntaxPalette* palette;
+};
+
+void emitStyleWithPalette(const CodeBlastStyleSpan* s, void* ud) {
+    if (!s || !ud) return;
+    auto* ctx = static_cast<StyleEmitCtx*>(ud);
+    ctx->out->push_back({
+        s->startCol,
+        s->length,
+        resolveTokenColor(*s, *ctx->palette),
+        std::nullopt,
+        s->underline != 0
+    });
+}
+
+} // namespace
+
 std::vector<kitui::TextStyleSpan> PluginManager::highlightLine(
     const CodeBlastLanguagePlugin& plugin,
-    std::string_view line
+    std::string_view line,
+    const kitui::SyntaxPalette& palette
 ) const {
     std::vector<kitui::TextStyleSpan> out;
     if (!plugin.highlightLine || line.empty()) return out;
+    StyleEmitCtx ctx { &out, &palette };
+    plugin.highlightLine(line.data(), line.size(), &emitStyleWithPalette, &ctx);
+    return out;
+}
 
-    auto emit = [](const CodeBlastStyleSpan* s, void* ud) {
-        if (!s || !ud) return;
-        auto* vec = static_cast<std::vector<kitui::TextStyleSpan>*>(ud);
-        vec->push_back({
-            s->startCol,
-            s->length,
-            kit2d::Color { s->r, s->g, s->b, s->a },
-            std::nullopt,
-            s->underline != 0
-        });
-    };
-    plugin.highlightLine(line.data(), line.size(), emit, &out);
+std::vector<kitui::TextStyleSpan> PluginManager::highlightLineInContext(
+    const CodeBlastLanguagePlugin& plugin,
+    const std::vector<std::string>& lines,
+    std::size_t lineIndex,
+    const kitui::SyntaxPalette& palette
+) const {
+    if (lineIndex >= lines.size() || lines[lineIndex].empty()) return {};
+    if (!plugin.highlightLineInContext) {
+        return highlightLine(plugin, lines[lineIndex], palette);
+    }
+    std::vector<const char*> ptrs;
+    ptrs.reserve(lines.size());
+    for (const auto& l : lines) ptrs.push_back(l.c_str());
+
+    std::vector<kitui::TextStyleSpan> out;
+    StyleEmitCtx ctx { &out, &palette };
+    plugin.highlightLineInContext(ptrs.data(), ptrs.size(), lineIndex, &emitStyleWithPalette, &ctx);
     return out;
 }
 
@@ -379,6 +429,86 @@ const CodeBlastAiAgentPlugin* PluginManager::findAiAgentPluginById(std::string_v
         }
     }
     return nullptr;
+}
+
+std::vector<PluginFileTemplate> PluginManager::fileTemplatesForDirectory(const std::filesystem::path& dir) const {
+    // Detect which loaded language plugins have matching source files in `dir` (or immediate parent).
+    std::unordered_map<std::string, int> langScores;
+    auto scanDir = [&](const std::filesystem::path& d, int weight) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(d, ec)) return;
+        int checked = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(d, ec)) {
+            if (ec || ++checked > 80) break;
+            if (!entry.is_regular_file(ec)) continue;
+            if (const auto* lp = findLanguagePluginForFile(entry.path()); lp && lp->languageId) {
+                langScores[lp->languageId] += weight;
+            }
+        }
+    };
+    scanDir(dir, 3);
+    if (langScores.empty() && dir.has_parent_path()) {
+        scanDir(dir.parent_path(), 1);
+    }
+
+    std::vector<std::pair<int, const CodeBlastLanguagePlugin*>> ranked;
+    for (const auto& p : plugins_) {
+        if (!p.descriptor || !p.descriptor->languagePlugin) continue;
+        const auto* lp = p.descriptor->languagePlugin;
+        if (!lp->listFileTemplates || !lp->generateFileTemplate) continue;
+        const int score = (lp->languageId && langScores.count(lp->languageId)) ? langScores[lp->languageId] : 0;
+        if (langScores.empty() || score > 0) {
+            ranked.push_back({ score, lp });
+        }
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+
+    std::vector<PluginFileTemplate> out;
+    for (const auto& [score, lp] : ranked) {
+        (void)score;
+        CodeBlastFileTemplate buf[16] {};
+        const std::size_t n = lp->listFileTemplates(buf, 16);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!buf[i].id || !buf[i].label) continue;
+            out.push_back({
+                lp->languageId ? lp->languageId : "",
+                buf[i].id,
+                buf[i].label,
+                buf[i].defaultExt ? buf[i].defaultExt : ""
+            });
+        }
+    }
+    return out;
+}
+
+std::optional<std::filesystem::path> PluginManager::generateFileFromTemplate(
+    std::string_view templateId,
+    std::string_view symbolName,
+    const std::filesystem::path& targetDir
+) const {
+    const std::string tid(templateId);
+    const std::string sym(symbolName);
+    const std::string dirStr = targetDir.string();
+    for (const auto& p : plugins_) {
+        if (!p.descriptor || !p.descriptor->languagePlugin) continue;
+        const auto* lp = p.descriptor->languagePlugin;
+        if (!lp->listFileTemplates || !lp->generateFileTemplate) continue;
+        CodeBlastFileTemplate buf[16] {};
+        const std::size_t n = lp->listFileTemplates(buf, 16);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (buf[i].id && templateId == buf[i].id) {
+                char outPath[1024] {};
+                if (lp->generateFileTemplate(tid.c_str(), sym.c_str(), dirStr.c_str(), outPath, sizeof(outPath)) != 0 &&
+                    outPath[0] != '\0') {
+                    return std::filesystem::path(outPath);
+                }
+                return std::nullopt;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace codeblast

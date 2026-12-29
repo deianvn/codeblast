@@ -36,6 +36,9 @@ public:
     std::vector<std::string> drainPendingActions();
     void clear();
 
+    static void setWindowTitle(const std::string& title);
+    static void setAppIcon(const std::string& iconPath);
+
 private:
     bool installed_ { false };
 };

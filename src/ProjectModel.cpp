@@ -3,6 +3,8 @@
 #include "kitui/LanguageRegistry.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
@@ -15,14 +17,202 @@ bool shouldSkipEntry(const std::string& name) noexcept {
            name.rfind("build-", 0) == 0 || name.rfind("cmake-build-", 0) == 0;
 }
 
+std::string runGitCapture(const std::string& cmd) {
+    std::string out;
+    if (FILE* pipe = ::popen(cmd.c_str(), "r")) {
+        char buf[1024];
+        while (const std::size_t n = std::fread(buf, 1, sizeof(buf), pipe)) {
+            out.append(buf, n);
+        }
+        ::pclose(pipe);
+    }
+    return out;
+}
+
+std::string normalizePathKey(const std::filesystem::path& p) {
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(p, ec);
+    return (ec ? p.lexically_normal() : canon).string();
+}
+
 } // namespace
 
-void ProjectModel::setRoot(const std::filesystem::path& rootDir) {
+void ProjectModel::setRoot(const std::filesystem::path& rootDir, bool refreshGit) {
     std::error_code ec;
     root_ = std::filesystem::weakly_canonical(rootDir, ec);
     if (ec) root_ = rootDir;
     expandedDirs_.clear();
     expandedDirs_.insert(root_.string());
+    gitSnapshot_ = {};
+    if (refreshGit) {
+        refreshGitStatus();
+    }
+}
+
+void ProjectModel::scanGitRepo(
+    const std::filesystem::path& repoRoot,
+    const std::filesystem::path& workspaceRoot,
+    ProjectGitSnapshot& out
+) {
+    const std::string repoKey = normalizePathKey(repoRoot);
+    const std::string wsKey = normalizePathKey(workspaceRoot);
+    const std::string qRepo = "\"" + repoRoot.string() + "\"";
+
+    // 1. Uncommitted changes (staged, unstaged, untracked)
+    const std::string statusOut = runGitCapture("git -C " + qRepo + " status --porcelain -uall 2>/dev/null");
+    std::size_t start = 0;
+    while (start < statusOut.size()) {
+        const auto nl = statusOut.find('\n', start);
+        const std::size_t end = (nl == std::string::npos) ? statusOut.size() : nl;
+        std::string line = statusOut.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+
+        if (line.size() >= 4) {
+            const char x = line[0];
+            const char y = line[1];
+            std::string rel = line.substr(3);
+            if (const auto arrow = rel.find(" -> "); arrow != std::string::npos) {
+                rel = rel.substr(arrow + 4);
+            }
+            if (rel.size() >= 2 && rel.front() == '"' && rel.back() == '"') {
+                rel = rel.substr(1, rel.size() - 2);
+            }
+
+            char code = 'M';
+            if (x == '?' && y == '?') code = '?';
+            else if (x == 'A' || y == 'A') code = 'A';
+            else if (x == 'D' || y == 'D') code = 'D';
+            else code = 'M';
+
+            const std::filesystem::path fullPath = repoRoot / rel;
+            const std::string fullKey = normalizePathKey(fullPath);
+            out.fileStatus[fullKey] = code;
+
+            // Mark ancestor folders up to repoRoot (and workspaceRoot) as containing uncommitted changes
+            std::filesystem::path cur = fullPath.parent_path();
+            int guard = 0;
+            while (!cur.empty() && guard++ < 64) {
+                const std::string dirKey = normalizePathKey(cur);
+                out.dirtyDirs.insert(dirKey);
+                if (dirKey == repoKey || dirKey == wsKey) break;
+                const auto parent = cur.parent_path();
+                if (parent == cur) break;
+                cur = parent;
+            }
+        }
+
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+
+    // 2. Unpushed commits (ahead of upstream tracking branch, or local commits not on any remote)
+    auto parseCount = [](const std::string& s) -> int {
+        std::string trimmed;
+        for (char c : s) {
+            if (c >= '0' && c <= '9') trimmed.push_back(c);
+            else if (!trimmed.empty()) break;
+        }
+        return trimmed.empty() ? -1 : std::atoi(trimmed.c_str());
+    };
+
+    int unpushed = parseCount(runGitCapture("git -C " + qRepo + " rev-list --count @{u}..HEAD 2>/dev/null"));
+    if (unpushed < 0) {
+        unpushed = parseCount(runGitCapture("git -C " + qRepo + " rev-list --count --branches --not --remotes 2>/dev/null"));
+    }
+    if (unpushed > 0) {
+        out.repoUnpushedCounts[repoKey] = unpushed;
+    }
+}
+
+ProjectGitSnapshot ProjectModel::computeGitSnapshot(const std::filesystem::path& rootDir) {
+    ProjectGitSnapshot snap;
+    if (rootDir.empty()) return snap;
+
+    std::error_code ec;
+    if (!std::filesystem::exists(rootDir, ec)) return snap;
+
+    std::unordered_set<std::string> scannedRepos;
+    auto tryScan = [&](const std::filesystem::path& candidate) {
+        const std::string key = normalizePathKey(candidate);
+        if (scannedRepos.insert(key).second) {
+            scanGitRepo(candidate, rootDir, snap);
+        }
+    };
+
+    if (std::filesystem::exists(rootDir / ".git", ec)) {
+        tryScan(rootDir);
+    } else {
+        std::string top = runGitCapture("git -C \"" + rootDir.string() + "\" rev-parse --show-toplevel 2>/dev/null");
+        while (!top.empty() && (top.back() == '\n' || top.back() == '\r')) top.pop_back();
+        if (!top.empty()) {
+            tryScan(std::filesystem::path(top));
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(rootDir, ec)) {
+            if (ec) break;
+            std::error_code dirEc;
+            if (!entry.is_directory(dirEc)) continue;
+            if (shouldSkipEntry(entry.path().filename().string())) continue;
+            if (std::filesystem::exists(entry.path() / ".git", dirEc)) {
+                tryScan(entry.path());
+            }
+        }
+    }
+    return snap;
+}
+
+void ProjectModel::applyGitSnapshot(ProjectGitSnapshot snapshot) {
+    gitSnapshot_ = std::move(snapshot);
+}
+
+void ProjectModel::refreshGitStatus() {
+    gitSnapshot_ = computeGitSnapshot(root_);
+}
+
+char ProjectModel::gitFileStatus(const std::filesystem::path& path) const {
+    const auto it = gitSnapshot_.fileStatus.find(normalizePathKey(path));
+    return (it != gitSnapshot_.fileStatus.end()) ? it->second : '\0';
+}
+
+bool ProjectModel::dirHasUncommittedChanges(const std::filesystem::path& dir) const {
+    return gitSnapshot_.dirtyDirs.count(normalizePathKey(dir)) > 0;
+}
+
+int ProjectModel::repoUnpushedCount(const std::filesystem::path& repoRoot) const {
+    const auto it = gitSnapshot_.repoUnpushedCounts.find(normalizePathKey(repoRoot));
+    return (it != gitSnapshot_.repoUnpushedCounts.end()) ? it->second : 0;
+}
+
+void ProjectModel::applyGitDecoration(kitui::TreeNode& node, const std::filesystem::path& nodePath) const {
+    constexpr kit2d::Color kColorModified { 245, 194, 107, 255 }; // warm amber
+    constexpr kit2d::Color kColorAdded    { 115, 218, 145, 255 }; // crisp green
+    constexpr kit2d::Color kColorDeleted  { 248, 113, 113, 255 }; // soft red
+    constexpr kit2d::Color kColorUnpushed { 251, 146, 60,  255 }; // bright orange
+
+    if (node.isFolder) {
+        const int unpushed = repoUnpushedCount(nodePath);
+        if (unpushed > 0) {
+            node.statusTag = "unpushed (" + std::to_string(unpushed) + ")";
+            node.statusColor = kColorUnpushed;
+            node.tintLabel = false;
+        } else if (dirHasUncommittedChanges(nodePath)) {
+            node.statusTag = "*";
+            node.statusColor = kColorModified;
+            node.tintLabel = false;
+        }
+        return;
+    }
+
+    const char st = gitFileStatus(nodePath);
+    if (st == '\0') return;
+    node.statusTag = std::string(1, st);
+    node.tintLabel = true;
+    if (st == 'A' || st == '?') {
+        node.statusColor = kColorAdded;
+    } else if (st == 'D') {
+        node.statusColor = kColorDeleted;
+    } else {
+        node.statusColor = kColorModified;
+    }
 }
 
 void ProjectModel::toggleExpanded(const std::string& dirPath) {
@@ -42,7 +232,26 @@ std::vector<kitui::TreeNode> ProjectModel::buildTreeNodes(int maxDepth) const {
     if (root_.empty()) return out;
     std::error_code ec;
     if (!std::filesystem::exists(root_, ec)) return out;
-    appendDirNodes(root_, 0, maxDepth, out);
+
+    // Always display the workspace root folder at depth 0 (auto-expanded by default)
+    // as the parent of all project files & subfolders.
+    const std::string full = root_.string();
+    const bool expanded = isExpanded(full);
+    std::string rootLabel = root_.filename().string();
+    if (rootLabel.empty()) rootLabel = full;
+    kitui::TreeNode rootNode {
+        full,
+        std::move(rootLabel),
+        "DIR",
+        0,
+        true,
+        expanded
+    };
+    applyGitDecoration(rootNode, root_);
+    out.push_back(std::move(rootNode));
+    if (expanded) {
+        appendDirNodes(root_, 1, maxDepth, out);
+    }
     return out;
 }
 
@@ -108,14 +317,16 @@ void ProjectModel::appendDirNodes(
         const std::string full = nodePath.string();
         const bool expanded = isDir && isExpanded(full);
 
-        out.push_back({
+        kitui::TreeNode node {
             full,
             label,
             badgeForPath(nodePath, isDir),
             depth,
             isDir,
             expanded
-        });
+        };
+        applyGitDecoration(node, nodePath);
+        out.push_back(std::move(node));
 
         if (expanded) {
             appendDirNodes(nodePath, depth + 1, maxDepth, out);

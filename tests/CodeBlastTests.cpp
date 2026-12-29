@@ -2,6 +2,7 @@
 #include "ArchitectureView.hpp"
 #include "CMakeModel.hpp"
 #include "CompletionEngine.hpp"
+#include "GitViews.hpp"
 #include "IdeApp.hpp"
 #include "LanguageAnalyzer.hpp"
 #include "PluginManager.hpp"
@@ -140,8 +141,8 @@ void testIdeAppHeadlessWorkflow() {
     const std::filesystem::path ws = "/Users/A1AC6BC/Projects/misc/codeblast";
     IdeApp app(ws);
 
-    // Starts with welcome tab and 5 attachable panels across Left, Bottom, Right
-    REQUIRE(app.activeTab() != nullptr);
+    // Starts clean with no scratch tab and 5 attachable panels across Left, Bottom, Right
+    REQUIRE(app.activeTab() == nullptr);
     REQUIRE(app.dock().isOverlayMode());
     REQUIRE(!app.dock().hasAnyOpenPanel());
     REQUIRE(app.dock().panelSide("panel/project") == kitui::DockSide::Left);
@@ -497,8 +498,8 @@ void testDiagnosticsPluginAndFixPrompt() {
     const auto& gOpen = app.dock().compute({ 0.0f, 0.0f, 1440.0f, 900.0f });
     REQUIRE(gOpen.left.open);
     REQUIRE(std::fabs(gOpen.centerArea.w - fullCenterW) < 1.0f); // centerArea never shrinks!
-    REQUIRE(std::fabs(gOpen.left.panelRect.y - (gOpen.centerArea.y + 33.0f)) < 1.0f); // overlaps the 1px workspace top border
-    REQUIRE(std::fabs(gOpen.left.panelRect.h - (gOpen.centerArea.h - 33.0f)) < 1.0f); // covers Code/Arch canvas + top border!
+    REQUIRE(std::fabs(gOpen.left.panelRect.y - (gOpen.centerArea.y + 33.0f + 14.0f)) < 1.0f); // 14px top floating margin below header
+    REQUIRE(std::fabs(gOpen.left.panelRect.h - (gOpen.centerArea.h - 33.0f - 28.0f)) < 1.0f); // 14px top + 14px bottom floating margin
 
     // Clicking on the center area outside the overlay auto-hides it
     kit2d::EventFrame clickCenter;
@@ -719,18 +720,23 @@ void testProjectTreeDeepNestingAndFlattenPackages() {
     ProjectModel model;
     model.setRoot(tmpDir);
 
-    // Default: flattenPackages == true -> collapses single-child chain into one node
+    // Default: flattenPackages == true -> root folder (depth 0, expanded) + collapsed single-child chain (depth 1)
     REQUIRE(model.flattenPackages());
     auto nodes = model.buildTreeNodes();
-    REQUIRE(nodes.size() == 1);
-    REQUIRE(nodes[0].label == "src/main/java/com/acme/feature/ui");
+    REQUIRE(nodes.size() == 2);
+    REQUIRE(nodes[0].label == tmpDir.filename().string());
     REQUIRE(nodes[0].isFolder);
+    REQUIRE(nodes[0].expanded);
+    REQUIRE(nodes[0].depth == 0);
+    REQUIRE(nodes[1].label == "src/main/java/com/acme/feature/ui");
+    REQUIRE(nodes[1].isFolder);
+    REQUIRE(nodes[1].depth == 1);
 
     // Expanding the flattened folder immediately reveals the deeply nested file (depth 7 > old cap 4)
-    model.toggleExpanded(nodes[0].id);
+    model.toggleExpanded(nodes[1].id);
     nodes = model.buildTreeNodes();
-    REQUIRE(nodes.size() == 2);
-    REQUIRE(nodes[1].label == "App.kt");
+    REQUIRE(nodes.size() == 3);
+    REQUIRE(nodes[2].label == "App.kt");
 
     // Disable flattenPackages -> each level is separate and still expands past depth 4
     model.setFlattenPackages(false);
@@ -743,7 +749,7 @@ void testProjectTreeDeepNestingAndFlattenPackages() {
     const auto unflattened = model.buildTreeNodes();
     bool foundDeepFile = false;
     for (const auto& n : unflattened) {
-        if (n.label == "App.kt" && n.depth == 7) foundDeepFile = true;
+        if (n.label == "App.kt" && n.depth == 8) foundDeepFile = true;
     }
     REQUIRE(foundDeepFile);
 
@@ -846,6 +852,220 @@ void testMultiProjectWorkspaceDiscovery() {
     std::filesystem::remove_all(tmpRoot);
 }
 
+void testCodeDiffAndGitHistoryViews() {
+    CodeDiffView diff;
+    const std::string sampleDiff =
+        "diff --git a/src/Foo.cpp b/src/Foo.cpp\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/Foo.cpp\n"
+        "+++ b/src/Foo.cpp\n"
+        "@@ -10,4 +10,5 @@ int foo() {\n"
+        "     int a = 1;\n"
+        "-    int b = 2;\n"
+        "+    int b = 3;\n"
+        "+    int c = 4;\n"
+        "     return a + b;\n";
+    diff.setDiff("Git Diff — Foo.cpp", "src/Foo.cpp", sampleDiff);
+    REQUIRE(diff.addedCount() == 2);
+    REQUIRE(diff.removedCount() == 1);
+    REQUIRE(diff.lines().size() == 7); // FileHeader + HunkHeader + 5 body lines
+    REQUIRE(diff.lines()[0].kind == DiffLineKind::FileHeader);
+    REQUIRE(diff.lines()[0].text == "src/Foo.cpp");
+    REQUIRE(diff.lines()[1].kind == DiffLineKind::HunkHeader);
+    REQUIRE(diff.lines()[2].kind == DiffLineKind::Context);
+    REQUIRE(diff.lines()[2].oldLine == 10);
+    REQUIRE(diff.lines()[2].newLine == 10);
+    REQUIRE(diff.lines()[3].kind == DiffLineKind::Removed);
+    REQUIRE(diff.lines()[3].oldLine == 11);
+    REQUIRE(diff.lines()[3].newLine == 0);
+    REQUIRE(diff.lines()[4].kind == DiffLineKind::Added);
+    REQUIRE(diff.lines()[4].oldLine == 0);
+    REQUIRE(diff.lines()[4].newLine == 11);
+    REQUIRE(diff.lines()[5].kind == DiffLineKind::Added);
+    REQUIRE(diff.lines()[5].newLine == 12);
+
+    GitHistoryView hist;
+    const std::string sampleLog =
+        "a1b2c3d\x1f" "2026-12-28\x1f" "Alice\x1f" "Add diff viewer\n"
+        "e4f5g6h\x1f" "2026-12-27\x1f" "Bob\x1f" "Initial commit\n";
+    hist.setHistory("/tmp/repo/src/Foo.cpp", "/tmp/repo", sampleLog);
+    REQUIRE(hist.commits().size() == 2);
+    REQUIRE(hist.commits()[0].hash == "a1b2c3d");
+    REQUIRE(hist.commits()[0].date == "2026-12-28");
+    REQUIRE(hist.commits()[0].author == "Alice");
+    REQUIRE(hist.commits()[0].subject == "Add diff viewer");
+    REQUIRE(hist.commits()[1].hash == "e4f5g6h");
+
+    // 3. ProjectModel git uncommitted file status & root unpushed indicator
+    const std::filesystem::path gitRepo = "/tmp/codeblast_git_status_test";
+    std::filesystem::remove_all(gitRepo);
+    std::filesystem::create_directories(gitRepo / "src");
+    {
+        std::ofstream(gitRepo / "src" / "main.cpp") << "int main() { return 0; }\n";
+    }
+    const std::string initCmd =
+        "git -C \"" + gitRepo.string() + "\" init -q && "
+        "git -C \"" + gitRepo.string() + "\" config user.email test@example.com && "
+        "git -C \"" + gitRepo.string() + "\" config user.name Tester && "
+        "git -C \"" + gitRepo.string() + "\" add . && "
+        "git -C \"" + gitRepo.string() + "\" commit -q -m \"Initial commit\"";
+    REQUIRE(std::system(initCmd.c_str()) == 0);
+
+    // Modify tracked file and create an untracked file
+    {
+        std::ofstream(gitRepo / "src" / "main.cpp") << "int main() { return 1; }\n";
+        std::ofstream(gitRepo / "src" / "extra.cpp") << "void extra() {}\n";
+    }
+
+    ProjectModel pm;
+    pm.setRoot(gitRepo);
+    REQUIRE(pm.repoUnpushedCount(gitRepo) >= 1);
+    REQUIRE(pm.gitFileStatus(gitRepo / "src" / "main.cpp") == 'M');
+    REQUIRE(pm.gitFileStatus(gitRepo / "src" / "extra.cpp") == '?');
+    REQUIRE(pm.dirHasUncommittedChanges(gitRepo / "src"));
+
+    const auto nodes = pm.buildTreeNodes();
+    REQUIRE(!nodes.empty());
+    REQUIRE(nodes[0].depth == 0);
+    REQUIRE(nodes[0].statusTag.find("unpushed") != std::string::npos);
+
+    std::filesystem::remove_all(gitRepo);
+}
+
+void testSemanticHighlightingAndThemePalettes() {
+    PluginManager pm;
+    REQUIRE(pm.loadFromDirectory(CODEBLAST_TEST_PLUGINS_DIR) >= 4);
+    const auto* cpp = pm.findLanguagePluginById("cpp");
+    REQUIRE(cpp != nullptr);
+
+    const auto darkTheme = kitui::Theme::forPreset(kitui::ThemePreset::Dark);
+    const auto lightTheme = kitui::Theme::forPreset(kitui::ThemePreset::Light);
+    const auto midTheme = kitui::Theme::forPreset(kitui::ThemePreset::Midnight);
+    const auto paperTheme = kitui::Theme::forPreset(kitui::ThemePreset::PaperLight);
+    // Distinct per-theme syntax palettes
+    REQUIRE(darkTheme.syntax.type.r != lightTheme.syntax.type.r || darkTheme.syntax.type.g != lightTheme.syntax.type.g);
+    REQUIRE(darkTheme.syntax.keyword.r != midTheme.syntax.keyword.r || darkTheme.syntax.keyword.g != midTheme.syntax.keyword.g);
+    REQUIRE(lightTheme.syntax.keyword.r != paperTheme.syntax.keyword.r || lightTheme.syntax.keyword.g != paperTheme.syntax.keyword.g);
+
+    const std::vector<std::string> buf {
+        "struct my_widget { int count; float ratio; };",
+        "/* block comment",
+        "   still inside comment */",
+        "void demo(my_widget w, MyClass c, std::string s) {",
+        "    std::cout << s;",
+        "}"
+    };
+
+    auto colorEq = [](kit2d::Color a, kit2d::Color b) {
+        return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+    };
+
+    // Line 2 is inside a multi-line block comment
+    const auto cmtSpans = pm.highlightLineInContext(*cpp, buf, 2, darkTheme.syntax);
+    REQUIRE(!cmtSpans.empty());
+    REQUIRE(colorEq(cmtSpans[0].foreground, darkTheme.syntax.comment));
+
+    // Line 3: void, my_widget (lowercase declared struct!), MyClass, std::string all colored as Type
+    const auto declSpans = pm.highlightLineInContext(*cpp, buf, 3, lightTheme.syntax);
+    bool foundLowerStructType = false;
+    bool foundPascalType = false;
+    bool foundStdStringType = false;
+    for (const auto& sp : declSpans) {
+        const std::string_view tok = std::string_view(buf[3]).substr(sp.startCol, sp.length);
+        if (tok == "my_widget" && colorEq(sp.foreground, lightTheme.syntax.type)) foundLowerStructType = true;
+        if (tok == "MyClass" && colorEq(sp.foreground, lightTheme.syntax.type)) foundPascalType = true;
+        if (tok == "std::string" && colorEq(sp.foreground, lightTheme.syntax.type)) foundStdStringType = true;
+    }
+    REQUIRE(foundLowerStructType);
+    REQUIRE(foundPascalType);
+    REQUIRE(foundStdStringType);
+
+    // Line 4: `std::cout` is emitted as ONE unified span with namespaceSym color
+    const auto coutSpans = pm.highlightLineInContext(*cpp, buf, 4, darkTheme.syntax);
+    bool foundUnifiedStdCout = false;
+    for (const auto& sp : coutSpans) {
+        const std::string_view tok = std::string_view(buf[4]).substr(sp.startCol, sp.length);
+        if (tok == "std::cout" && colorEq(sp.foreground, darkTheme.syntax.namespaceSym)) {
+            foundUnifiedStdCout = true;
+        }
+    }
+    REQUIRE(foundUnifiedStdCout);
+
+    // Separate #include directive color from included header (<iostream> / "Foo.hpp")
+    const std::vector<std::string> incBuf { "#include <iostream>" };
+    const auto incSpans = pm.highlightLineInContext(*cpp, incBuf, 0, darkTheme.syntax);
+    bool foundIncDir = false;
+    bool foundIncHdr = false;
+    for (const auto& sp : incSpans) {
+        const std::string_view tok = std::string_view(incBuf[0]).substr(sp.startCol, sp.length);
+        if (tok == "#include" && colorEq(sp.foreground, darkTheme.syntax.preprocessor)) foundIncDir = true;
+        if (tok == "<iostream>" && colorEq(sp.foreground, darkTheme.syntax.stringLit)) foundIncHdr = true;
+    }
+    REQUIRE(foundIncDir);
+    REQUIRE(foundIncHdr);
+}
+
+void testAutoIncludeCompletionChoices() {
+    // 1. Core C++ STL symbol -> Core <iostream> auto-include on user accept
+    kitui::CodeEditor ed;
+    ed.setLanguage(kitui::CodeLanguage::Cpp);
+    ed.setText("#include <string>\n\nint main() {\n    std::cou\n}\n");
+    ed.setCursor({ 3, 12 });
+
+    const std::vector<HeaderSymbolEntry> emptyProj;
+    ed.setCompletionProvider([&](const std::vector<std::string>& lines, kitui::TextPos, std::string_view prefix) {
+        return CompletionEngine::completeWithHeaders(prefix, lines, {}, emptyProj);
+    });
+    ed.triggerAutocomplete(/*manual=*/true);
+    REQUIRE(ed.isAutocompleteOpen());
+
+    bool foundCoutCore = false;
+    for (const auto& item : ed.completions()) {
+        if (item.label == "std::cout" && item.isCoreHeader &&
+            item.autoInclude == "#include <iostream>" &&
+            item.detail.find("Core <iostream>") != std::string::npos) {
+            foundCoutCore = true;
+            break;
+        }
+    }
+    REQUIRE(foundCoutCore);
+    REQUIRE(ed.acceptAutocomplete());
+    const std::string afterAccept = ed.text();
+    REQUIRE(afterAccept.find("#include <iostream>") != std::string::npos);
+    REQUIRE(afterAccept.find("std::cout") != std::string::npos);
+
+    // 2. Project & external library header indexing
+    const std::filesystem::path tmpRoot = "/tmp/codeblast_autoinc_test";
+    std::filesystem::remove_all(tmpRoot);
+    std::filesystem::create_directories(tmpRoot / "app" / "include" / "myproj");
+    std::filesystem::create_directories(tmpRoot / "extlib" / "include" / "extlib");
+    {
+        std::ofstream(tmpRoot / "app" / "include" / "myproj" / "Widget.hpp")
+            << "#pragma once\nnamespace myproj {\nclass SuperWidget {\npublic:\n    void draw();\n};\n}\n";
+        std::ofstream(tmpRoot / "extlib" / "include" / "extlib" / "NetClient.hpp")
+            << "#pragma once\nnamespace extlib {\nstruct SuperClient {\n    int port;\n};\n}\n";
+    }
+    const auto indexed = CompletionEngine::indexProjectHeaders(tmpRoot / "app");
+    const auto projChoices = CompletionEngine::completeWithHeaders("Super", {}, {}, indexed);
+
+    bool foundLocal = false;
+    bool foundExternal = false;
+    for (const auto& item : projChoices) {
+        if (item.label == "myproj::SuperWidget" && !item.isCoreHeader &&
+            item.autoInclude == "#include \"myproj/Widget.hpp\"") {
+            foundLocal = true;
+        }
+        if (item.label == "extlib::SuperClient" && !item.isCoreHeader &&
+            item.autoInclude == "#include \"extlib/NetClient.hpp\"" &&
+            item.detail.find("extlib:") != std::string::npos) {
+            foundExternal = true;
+        }
+    }
+    REQUIRE(foundLocal);
+    REQUIRE(foundExternal);
+    std::filesystem::remove_all(tmpRoot);
+}
+
 int main() {
     testCompletionOutlineAndDiagnostics();
     testCMakeModelParsingAndTree();
@@ -859,6 +1079,9 @@ int main() {
     testProjectTreeDeepNestingAndFlattenPackages();
     testJavaPluginAndImportCollapsing();
     testMultiProjectWorkspaceDiscovery();
+    testCodeDiffAndGitHistoryViews();
+    testSemanticHighlightingAndThemePalettes();
+    testAutoIncludeCompletionChoices();
     testAiAgentPluginsAndViews();
     testKitRemotePhoneBridgeEndToEnd();
     testIdeAppHeadlessWorkflow();

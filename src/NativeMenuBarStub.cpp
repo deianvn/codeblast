@@ -22,4 +22,7 @@ void NativeMenuBar::clear() {
     installed_ = false;
 }
 
+void NativeMenuBar::setWindowTitle(const std::string&) {}
+void NativeMenuBar::setAppIcon(const std::string&) {}
+
 } // namespace codeblast

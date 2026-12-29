@@ -3,12 +3,23 @@
 #include "kitui/CodeEditor.hpp"
 
 #include <cstddef>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace codeblast {
+
+struct HeaderSymbolEntry {
+    std::string symbol;       // Qualified name ("std::cout", "kitui::TooltipController")
+    std::string shortName;    // Unqualified name ("cout", "TooltipController")
+    std::string kindBadge;    // "FN", "CLS", "STR", "ENM", "TY", "VAR"
+    std::string includeLine;  // Concrete directive: "#include <iostream>" or "#include \"kitui/Tooltip.hpp\""
+    std::string displayPath;  // Shown in popup: "Core <iostream>" or "kitui/Tooltip.hpp"
+    std::filesystem::path sourceFile; // Empty for core headers; absolute path for project/external headers
+    bool isCoreHeader { false };
+};
 
 struct OutlineSymbol {
     std::string name;
@@ -55,6 +66,21 @@ public:
 
     // Parses Clang/GCC compiler diagnostic lines ("path:line:col: error: message").
     static std::optional<ParsedDiagnostic> parseCompilerDiagnostic(std::string_view line);
+
+    // Curated C++ standard library symbol -> core header table (std::cout -> <iostream>, etc.).
+    static const std::vector<HeaderSymbolEntry>& coreCppHeaderSymbols();
+
+    // Scans workspace + sibling library headers (.hpp/.h/.hh/.hxx) for project/external auto-include choices.
+    static std::vector<HeaderSymbolEntry> indexProjectHeaders(const std::filesystem::path& workspaceRoot);
+
+    // Returns ranked auto-include completion choices for C/C++ matching `prefix`
+    // (both Core C++ headers and indexed project/external library headers).
+    static std::vector<kitui::CompletionItem> completeWithHeaders(
+        std::string_view prefix,
+        const std::vector<std::string>& activeLines,
+        const std::filesystem::path& activeFilePath,
+        const std::vector<HeaderSymbolEntry>& projectHeaders
+    );
 };
 
 } // namespace codeblast

@@ -1,5 +1,6 @@
 #include "ArchitectureView.hpp"
 
+#include "kitui/IconAtlas.hpp"
 #include "kitui/TextRenderer.hpp"
 #include "kitui/Widgets.hpp"
 
@@ -368,7 +369,7 @@ void ArchitectureView::renderTopBar(kit2d::Graphics& g, const kitui::Theme& them
     const float crumbPx = tr.uiFontPx();
     tr.drawTextFitted(g, breadcrumb, x, bar.y + (bar.h - tr.lineHeight(crumbPx)) * 0.5f, 440.0f, crumbPx, theme.textPrimary);
 
-    float rx = bar.right() - 10.0f;
+    float rx = bar.right() - 10.0f - topBarRightInset_;
     auto placeRight = [&](float w) -> kitui::RectF {
         rx -= w;
         kitui::RectF r { rx, y, w, bh };
@@ -448,6 +449,8 @@ void ArchitectureView::renderWorkspaceOverview(kit2d::Graphics& g, const kitui::
 
         setColor(g, theme.surfaceElevated);
         g.fillRect(kitui::draw::toIntRect(r));
+        kitui::draw::drawRipple(g, theme, r);
+        g.setClipRect(&clip);
         setColor(g, theme.focusRing);
         g.drawRect(kitui::draw::toIntRect(r));
 
@@ -540,6 +543,8 @@ void ArchitectureView::renderAppOverview(kit2d::Graphics& g, const kitui::Theme&
 
             setColor(g, theme.surfaceElevated);
             g.fillRect(kitui::draw::toIntRect(r));
+            kitui::draw::drawRipple(g, theme, r);
+            g.setClipRect(&clip);
             setColor(g, theme.border);
             g.drawRect(kitui::draw::toIntRect(r));
 
@@ -557,6 +562,8 @@ void ArchitectureView::renderAppOverview(kit2d::Graphics& g, const kitui::Theme&
     // 3. Draw Big Center App Card on top
     setColor(g, theme.surfaceSelected);
     g.fillRect(kitui::draw::toIntRect(appCardRect_));
+    kitui::draw::drawRipple(g, theme, appCardRect_);
+    g.setClipRect(&clip);
     setColor(g, theme.focusRing);
     g.drawRect(kitui::draw::toIntRect(appCardRect_));
     g.drawRect(kitui::draw::toIntRect({ appCardRect_.x + 1.0f, appCardRect_.y + 1.0f, appCardRect_.w - 2.0f, appCardRect_.h - 2.0f }));
@@ -675,14 +682,17 @@ void ArchitectureView::renderModulesView(kit2d::Graphics& g, const kitui::Theme&
 
         setColor(g, mod.isUtilsGroup ? theme.surface : theme.surfaceElevated);
         g.fillRect(kitui::draw::toIntRect(r));
+        kitui::draw::drawRipple(g, theme, r);
+        g.setClipRect(&clip);
         setColor(g, mod.splitCandidates > 0 ? theme.danger : diffColor(mod.diffStatus, theme));
         g.drawRect(kitui::draw::toIntRect(r));
 
-        const std::string badge = mod.isUtilsGroup ? "UTL" : "MOD";
-        setColor(g, theme.badgeBg);
-        g.fillRect({ static_cast<int>(r.x) + 10, static_cast<int>(r.y) + 10, 32, 18 });
-        kitui::draw::drawTextFitted(g, badge, static_cast<int>(r.x) + 14, static_cast<int>(r.y) + 12, 26, 1, theme.accent);
-        kitui::draw::drawTextFitted(g, mod.name, static_cast<int>(r.x) + 48, static_cast<int>(r.y) + 11, static_cast<int>(r.w) - 58, 2, theme.textPrimary);
+        const kitui::IconId modIcon = mod.isUtilsGroup ? kitui::IconId::SymbolUtils : kitui::IconId::SymbolModule;
+        kitui::IconAtlas::instance().draw(
+            g, modIcon, r.x + 10.0f, r.y + 10.0f, 18.0f,
+            kitui::IconAtlas::defaultColor(modIcon, theme)
+        );
+        kitui::draw::drawTextFitted(g, mod.name, static_cast<int>(r.x) + 34, static_cast<int>(r.y) + 11, static_cast<int>(r.w) - 44, 2, theme.textPrimary);
 
         const std::string stats = std::to_string(mod.componentIds.size()) + " classes  •  " +
                                   std::to_string(mod.totalFunctions) + " fns  •  " + std::to_string(mod.totalLines) + "L";
@@ -770,6 +780,8 @@ void ArchitectureView::renderClassesView(kit2d::Graphics& g, const kitui::Theme&
         const bool isSelected = (comp.id == selectedClassId_);
         setColor(g, isSelected ? theme.surfaceSelected : theme.surfaceElevated);
         g.fillRect(kitui::draw::toIntRect(r));
+        kitui::draw::drawRipple(g, theme, r);
+        g.setClipRect(&clip);
 
         kit2d::Color borderCol = isSelected ? theme.focusRing : diffColor(comp.diffStatus, theme);
         if (comp.inCycle || comp.splitCandidateCount > 0) borderCol = theme.danger;
@@ -779,10 +791,12 @@ void ArchitectureView::renderClassesView(kit2d::Graphics& g, const kitui::Theme&
             g.drawRect(kitui::draw::toIntRect({ r.x + 1.0f, r.y + 1.0f, r.w - 2.0f, r.h - 2.0f }));
         }
 
-        setColor(g, theme.badgeBg);
-        g.fillRect({ static_cast<int>(r.x) + 8, static_cast<int>(r.y) + 8, 30, 16 });
-        kitui::draw::drawTextFitted(g, comp.kindBadge, static_cast<int>(r.x) + 12, static_cast<int>(r.y) + 10, 24, 1, theme.accent);
-        kitui::draw::drawTextFitted(g, comp.name, static_cast<int>(r.x) + 44, static_cast<int>(r.y) + 10, static_cast<int>(r.w) - 86, 1, theme.textPrimary);
+        const kitui::IconId clsIcon = kitui::IconAtlas::iconForBadge(comp.kindBadge);
+        kitui::IconAtlas::instance().draw(
+            g, clsIcon, r.x + 8.0f, r.y + 8.0f, 16.0f,
+            kitui::IconAtlas::defaultColor(clsIcon, theme)
+        );
+        kitui::draw::drawTextFitted(g, comp.name, static_cast<int>(r.x) + 30, static_cast<int>(r.y) + 10, static_cast<int>(r.w) - 72, 1, theme.textPrimary);
 
         if (comp.diffStatus != DiffStatus::Unchanged) {
             const std::string tag = (comp.diffStatus == DiffStatus::Added) ? "+NEW"
@@ -851,6 +865,8 @@ void ArchitectureView::renderComponentZoom(kit2d::Graphics& g, const kitui::Them
 
         setColor(g, theme.surfaceElevated);
         g.fillRect(kitui::draw::toIntRect(r));
+        kitui::draw::drawRipple(g, theme, r);
+        g.setClipRect(&clip);
         const kit2d::Color hc = healthColor(fn.health);
         setColor(g, fn.health == HealthLevel::SplitCandidate ? theme.danger : theme.border);
         g.drawRect(kitui::draw::toIntRect(r));
@@ -896,6 +912,8 @@ void ArchitectureView::renderComponentZoom(kit2d::Graphics& g, const kitui::Them
             neighborRects_.push_back({ neighborId, nr });
             setColor(g, theme.surfaceElevated);
             g.fillRect(kitui::draw::toIntRect(nr));
+            kitui::draw::drawRipple(g, theme, nr);
+            g.setClipRect(&clip);
             setColor(g, e.isCyclic ? theme.danger : (e.diffStatus == DiffStatus::Added ? kit2d::Color { 74, 222, 128, 255 } : theme.border));
             g.drawRect(kitui::draw::toIntRect(nr));
             std::string label = (outgoing ? "-> " : "<- ") + (neighbor ? neighbor->name : neighborId);

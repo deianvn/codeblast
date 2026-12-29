@@ -180,4 +180,27 @@ void NativeMenuBar::clear() {
     gPendingMenuActions.clear();
 }
 
+void NativeMenuBar::setWindowTitle(const std::string& title) {
+    if (!isAvailable() || title.empty()) return;
+    @autoreleasepool {
+        NSWindow* win = [NSApp mainWindow];
+        if (!win && [NSApp windows].count > 0) {
+            win = [NSApp windows][0];
+        }
+        if (win) {
+            win.title = toNSString(title);
+        }
+    }
+}
+
+void NativeMenuBar::setAppIcon(const std::string& iconPath) {
+    if (!isAvailable() || iconPath.empty()) return;
+    @autoreleasepool {
+        NSImage* img = [[NSImage alloc] initWithContentsOfFile:toNSString(iconPath)];
+        if (img) {
+            [NSApp setApplicationIconImage:img];
+        }
+    }
+}
+
 } // namespace codeblast

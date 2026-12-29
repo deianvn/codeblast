@@ -52,6 +52,21 @@ if(NOT TARGET KitRemote::core)
     endif()
 endif()
 
+if(NOT TARGET KitFS::ui)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../kitfs/CMakeLists.txt")
+        set(KITFS_BUILD_UI ON CACHE BOOL "" FORCE)
+        set(KITFS_BUILD_DEMO OFF CACHE BOOL "" FORCE)
+        set(KITFS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(KITFS_INSTALL OFF CACHE BOOL "" FORCE)
+        set(KITFS_ENABLE_CURL OFF CACHE BOOL "" FORCE)
+        set(KITFS_ENABLE_LIBSMB2 OFF CACHE BOOL "" FORCE)
+        set(KITFS_KIT2D_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../kit2d" CACHE PATH "" FORCE)
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../kitfs" "${CMAKE_CURRENT_BINARY_DIR}/kitfs-build" EXCLUDE_FROM_ALL)
+    else()
+        find_package(KitFS 0.2 CONFIG REQUIRED)
+    endif()
+endif()
+
 add_library(codeblast_core STATIC
     src/AiAgentView.cpp
     src/ArchitectureModel.cpp
@@ -59,6 +74,7 @@ add_library(codeblast_core STATIC
     src/CMakeModel.cpp
     src/CompletionEngine.cpp
     src/FixPromptBuilder.cpp
+    src/GitViews.cpp
     src/LanguageAnalyzer.cpp
     src/PluginManager.cpp
     src/ProjectModel.cpp
@@ -78,7 +94,7 @@ target_include_directories(codeblast_core PUBLIC
 target_compile_definitions(codeblast_core PRIVATE
     CODEBLAST_DEFAULT_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
 )
-target_link_libraries(codeblast_core PUBLIC KitUI::core KitState::core KitRemote::core Kit2D::scene)
+target_link_libraries(codeblast_core PUBLIC KitUI::core KitState::core KitRemote::core KitFS::ui Kit2D::scene)
 if(UNIX AND NOT APPLE)
     target_link_libraries(codeblast_core PRIVATE dl)
 endif()
@@ -97,10 +113,45 @@ add_subdirectory(plugins/arch_kubernetes)
 add_subdirectory(plugins/diag_quality)
 add_subdirectory(plugins/ai_antigravity)
 add_subdirectory(plugins/ai_codex)
+add_subdirectory(plugins/ai_copilot)
+add_subdirectory(plugins/ai_claude)
 
-add_executable(codeblast src/Main.cpp)
+set(CODEBLAST_APP_SOURCES src/Main.cpp)
+if(WIN32)
+    list(APPEND CODEBLAST_APP_SOURCES assets/icons/codeblast.rc)
+elseif(APPLE)
+    set(CODEBLAST_MACOS_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/codeblast.icns")
+    set_source_files_properties("${CODEBLAST_MACOS_ICON}" PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources"
+    )
+    list(APPEND CODEBLAST_APP_SOURCES "${CODEBLAST_MACOS_ICON}")
+endif()
+
+add_executable(codeblast ${CODEBLAST_APP_SOURCES})
 target_link_libraries(codeblast PRIVATE codeblast_core)
-add_dependencies(codeblast codeblast_lang_cpp codeblast_lang_java codeblast_lang_kotlin codeblast_lang_python codeblast_arch_kubernetes codeblast_diag_quality codeblast_ai_antigravity codeblast_ai_codex)
+target_compile_definitions(codeblast PRIVATE
+    CODEBLAST_DEFAULT_ASSETS_DIR="${CMAKE_BINARY_DIR}/assets"
+)
+add_dependencies(codeblast codeblast_lang_cpp codeblast_lang_java codeblast_lang_kotlin codeblast_lang_python codeblast_arch_kubernetes codeblast_diag_quality codeblast_ai_antigravity codeblast_ai_codex codeblast_ai_copilot codeblast_ai_claude)
+if(APPLE)
+    set_target_properties(codeblast PROPERTIES
+        MACOSX_BUNDLE_BUNDLE_NAME "CodeBlast"
+        MACOSX_BUNDLE_ICON_FILE "codeblast.icns"
+    )
+endif()
+add_custom_command(TARGET codeblast POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/assets/icons"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons"
+        "${CMAKE_BINARY_DIR}/assets/icons"
+    COMMENT "Copying CodeBlast icon assets into build directory"
+)
+if(UNIX AND NOT APPLE)
+    install(FILES assets/icons/codeblast_256.png DESTINATION share/icons/hicolor/256x256/apps RENAME codeblast.png)
+    install(FILES assets/icons/codeblast_512.png DESTINATION share/icons/hicolor/512x512/apps RENAME codeblast.png)
+    install(FILES assets/icons/codeblast_icon.png DESTINATION share/icons/hicolor/1024x1024/apps RENAME codeblast.png)
+    install(FILES assets/linux/codeblast.desktop DESTINATION share/applications)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(codeblast PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -109,7 +160,7 @@ if(CODEBLAST_BUILD_TESTS)
     enable_testing()
     add_executable(codeblast_tests tests/CodeBlastTests.cpp)
     target_link_libraries(codeblast_tests PRIVATE codeblast_core)
-    add_dependencies(codeblast_tests codeblast_lang_cpp codeblast_lang_java codeblast_lang_kotlin codeblast_lang_python codeblast_arch_kubernetes codeblast_diag_quality codeblast_ai_antigravity codeblast_ai_codex)
+    add_dependencies(codeblast_tests codeblast_lang_cpp codeblast_lang_java codeblast_lang_kotlin codeblast_lang_python codeblast_arch_kubernetes codeblast_diag_quality codeblast_ai_antigravity codeblast_ai_codex codeblast_ai_copilot codeblast_ai_claude)
     target_compile_definitions(codeblast_tests PRIVATE
         CODEBLAST_TEST_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
     )

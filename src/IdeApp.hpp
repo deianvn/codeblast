@@ -6,6 +6,7 @@
 #include "CMakeModel.hpp"
 #include "CompletionEngine.hpp"
 #include "FixPromptBuilder.hpp"
+#include "GitViews.hpp"
 #include "NativeMenuBar.hpp"
 #include "PluginManager.hpp"
 #include "ProjectModel.hpp"
@@ -16,11 +17,15 @@
 #include "kitui/DockLayout.hpp"
 #include "kitui/TerminalView.hpp"
 #include "kitui/Theme.hpp"
+#include "kitui/Tooltip.hpp"
 #include "kitui/TreeView.hpp"
 #include "kitui/Widgets.hpp"
 
+#include <kitfs/FileSystem.hpp>
+#include <kitfs/ui/BrowserView.hpp>
 #include <kit2d/core/Events.hpp>
 #include <kit2d/core/Graphics.hpp>
+#include <kit2d/sprite/SpriteBatch.hpp>
 
 #include <filesystem>
 #include <memory>
@@ -30,11 +35,20 @@
 
 namespace codeblast {
 
+enum class TabKind : std::uint8_t {
+    Code = 0,
+    Diff,
+    GitHistory
+};
+
 struct EditorTab {
     std::string id;
     std::string title;
+    TabKind kind { TabKind::Code };
     std::filesystem::path filePath; // empty for unsaved scratch tabs
     kitui::CodeEditor editor;
+    std::unique_ptr<CodeDiffView> diffView;
+    std::unique_ptr<GitHistoryView> historyView;
 };
 
 struct TerminalTab {
@@ -82,7 +96,7 @@ public:
     void handleFrame(const kit2d::EventFrame& frame, int logicalW, int logicalH);
     void render(kit2d::Graphics& g, int logicalW, int logicalH);
     kit2d::SystemCursor desiredCursor() const noexcept {
-        if (openModalOpen_ || settingsModalOpen_ || fixPromptModalOpen_ || remoteModalOpen_ || contextMenuOpen_ || !openMenuId_.empty()) {
+        if (openModalOpen_ || settingsModalOpen_ || fixPromptModalOpen_ || remoteModalOpen_ || aiStatusModalOpen_ || contextMenuOpen_ || fileContextMenuOpen_ || createModalOpen_ || !openMenuId_.empty()) {
             return kit2d::SystemCursor::Default;
         }
         return dock_.desiredCursor();
@@ -100,6 +114,9 @@ public:
     bool isRemoteModalOpen() const noexcept { return remoteModalOpen_; }
     void openRemoteModal();
     void closeRemoteModal();
+    bool isAiStatusModalOpen() const noexcept { return aiStatusModalOpen_; }
+    void openAiStatusModal(const std::string& agentId);
+    void closeAiStatusModal();
     RemoteHostBridge& remoteBridge() noexcept { return remoteBridge_; }
     void syncRemoteSnapshot();
     void processRemoteActions();
@@ -143,8 +160,10 @@ private:
 
     void wireEditorCompletion(kitui::CodeEditor& editor);
     void refreshActiveTabDiagnostics();
-    void refreshProjectTree();
+    void refreshProjectTree(bool refreshGit = true);
+    void refreshGitStatusAsync();
     void refreshOutlineTree();
+    void refreshHeaderIndexAsync();
     void refreshCMakeTree();
     void runBuildCommand(const std::string& label, const std::string& command);
     void renderTopBar(kit2d::Graphics& g, kitui::RectF bar);
@@ -152,17 +171,30 @@ private:
     bool handleMenuBarFrame(kit2d::EventFrame const& frame, kitui::RectF menuBar);
     void renderCenterWorkspace(kit2d::Graphics& g, kitui::RectF area);
     void renderPanelContent(kit2d::Graphics& g, const std::string& panelId, kitui::RectF content);
-    void renderStatusBar(kit2d::Graphics& g, kitui::RectF bar);
+    void layoutOpenProjectModal(int logicalW, int logicalH);
+    void syncKitfsTheme();
     void renderOpenProjectModal(kit2d::Graphics& g, int logicalW, int logicalH);
-    bool handleOpenProjectModal(const kit2d::EventFrame& frame);
+    bool handleOpenProjectModal(const kit2d::EventFrame& frame, int logicalW, int logicalH);
     void renderSettingsModal(kit2d::Graphics& g, int logicalW, int logicalH);
     bool handleSettingsModal(const kit2d::EventFrame& frame);
     void renderContextMenu(kit2d::Graphics& g, int logicalW, int logicalH);
     bool handleContextMenu(const kit2d::EventFrame& frame);
+    void openFileContextMenu(float x, float y, const std::filesystem::path& targetPath);
+    void renderFileContextMenu(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleFileContextMenu(const kit2d::EventFrame& frame);
+    void openCreateModal(const std::string& kindId, const std::string& titleLabel);
+    void renderCreateModal(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleCreateModal(const kit2d::EventFrame& frame);
+    void runGitActionForPath(const std::string& gitAction, const std::filesystem::path& targetPath);
+    void openDiffTab(const std::string& tabId, const std::string& tabTitle, const std::string& headerTitle, const std::string& subtitle, std::string_view unifiedDiff);
+    void openGitHistoryTab(const std::filesystem::path& targetPath, const std::filesystem::path& repoDir, std::string_view formattedLog);
+    void openCommitDiff(const GitHistoryView& history, const GitCommitEntry& commit);
     void renderFixPromptModal(kit2d::Graphics& g, int logicalW, int logicalH);
     bool handleFixPromptModal(const kit2d::EventFrame& frame);
     void renderRemoteModal(kit2d::Graphics& g, int logicalW, int logicalH);
     bool handleRemoteModal(const kit2d::EventFrame& frame);
+    void renderAiStatusModal(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleAiStatusModal(const kit2d::EventFrame& frame);
     void openContextMenuForFix(float x, float y, const FixTarget& target, std::vector<std::string> fileLines);
     std::filesystem::path defaultAppearanceConfigPath() const;
 
@@ -180,6 +212,10 @@ private:
     MainViewMode mainViewMode_ { MainViewMode::Architecture };
     std::mutex pendingArchMutex_;
     std::optional<ArchitectureGraph> pendingArchGraph_;
+    std::mutex pendingGitMutex_;
+    std::optional<ProjectGitSnapshot> pendingGitSnapshot_;
+    std::mutex headerIndexMutex_;
+    std::vector<HeaderSymbolEntry> headerIndex_;
     std::optional<ArchitectureGraph> parentWorkspaceGraph_;
     std::filesystem::path activeArchRoot_;
 
@@ -236,37 +272,39 @@ private:
     kitui::TextInputState findInput_;
     kitui::RectF findBarRect_ {};
 
-    // Open Project modal state
-    struct ProjectCandidate {
-        std::filesystem::path path;
-        std::string name;
-        std::string badge; // "CMK", "GIT", "DIR"
-        kitui::RectF rect {};
-    };
+    // Open Project modal state (powered by KitFS::ui in Phone layout, folders-only mode)
     bool openModalOpen_ { false };
-    kitui::TextInputState openPathInput_;
-    std::vector<ProjectCandidate> projectCandidates_;
+    std::unique_ptr<kitfs::FileSystem> kitfsFs_;
+    std::unique_ptr<kitfs::ui::BrowserView> kitfsBrowser_;
+    std::unique_ptr<kit2d::SpriteBatch> kitfsBatch_;
+    bool kitfsPrepared_ { false };
     kitui::RectF openModalRect_ {};
-    kitui::RectF openPathRect_ {};
+    kitui::RectF openBrowserRect_ {};
     kitui::RectF openConfirmBtnRect_ {};
     kitui::RectF openCancelBtnRect_ {};
 
-    // Appearance Settings modal state
+    // Settings modal state (categorized: Appearance, Hotkeys)
+    enum class SettingsCategory : std::uint8_t { Appearance = 0, Hotkeys };
     struct SettingsActionRect {
         std::string id;
         kitui::RectF rect {};
     };
     bool settingsModalOpen_ { false };
+    SettingsCategory settingsCategory_ { SettingsCategory::Appearance };
     kitui::RectF settingsModalRect_ {};
     kitui::RectF settingsResetBtnRect_ {};
     kitui::RectF settingsCloseBtnRect_ {};
     kitui::RectF settingsPrefixRect_ {};
     kitui::TextInputState settingsPrefixInput_;
+    std::vector<SettingsActionRect> settingsCategoryRects_;
     std::vector<SettingsActionRect> settingsActionRects_;
-    std::vector<SettingsActionRect> statusAgentPillRects_;
+    kitui::SmoothScroll settingsHotkeysScrollY_;
+    kitui::RectF statusRemoteBtnRect_ {};
+    kitui::RectF viewToggleBtnRect_ {};
     std::vector<SettingsActionRect> openMenuItemRects_;
     std::vector<SettingsActionRect> openSubmenuItemRects_;
     kitui::CodeEditor previewEditor_;
+    kitui::TooltipController tooltip_;
 
     // Right-click Context Menu & Fix Prompt Modal state
     bool contextMenuOpen_ { false };
@@ -277,12 +315,39 @@ private:
     FixTarget pendingFixTarget_;
     std::vector<std::string> pendingFixFileLines_;
 
+    // Files View Right-Click Context Menu (with cascading New > and Git > submenus) & Create Modal
+    bool fileContextMenuOpen_ { false };
+    float fileContextMenuX_ { 0.0f };
+    float fileContextMenuY_ { 0.0f };
+    std::filesystem::path fileCtxTargetPath_;
+    std::filesystem::path fileCtxTargetDir_;
+    std::vector<PluginFileTemplate> fileCtxTemplates_;
+    std::string fileCtxHoveredId_;
+    std::string fileCtxOpenSub_;
+    std::string fileCtxHoveredSubId_;
+    kitui::RectF fileCtxMenuRect_ {};
+    kitui::RectF fileCtxSubRect_ {};
+    std::vector<SettingsActionRect> fileCtxItemRects_;
+    std::vector<SettingsActionRect> fileCtxSubItemRects_;
+
+    bool createModalOpen_ { false };
+    std::string createModalKindId_;
+    std::string createModalTitle_;
+    kitui::TextInputState createModalInput_;
+    kitui::RectF createModalRect_ {};
+    kitui::RectF createModalInputRect_ {};
+    kitui::RectF createModalOkRect_ {};
+    kitui::RectF createModalCancelRect_ {};
+
     bool fixPromptModalOpen_ { false };
+    bool fixPromptSendMenuOpen_ { false };
+    std::string fixPromptHoveredAgentId_;
     std::string activeFixPrompt_;
     kitui::CodeEditor fixPromptViewer_;
     kitui::RectF fixPromptModalRect_ {};
     kitui::RectF fixPromptCopyBtnRect_ {};
     kitui::RectF fixPromptSendAiBtnRect_ {};
+    kitui::RectF fixPromptSendMenuRect_ {};
     kitui::RectF fixPromptEditPrefixBtnRect_ {};
     kitui::RectF fixPromptCloseBtnRect_ {};
     std::vector<SettingsActionRect> fixPromptAgentBtnRects_;
@@ -301,6 +366,15 @@ private:
     kitui::RectF remoteCopyUriBtnRect_ {};
     kitui::RectF remoteCloseBtnRect_ {};
 
+    // AI Tool Status & Usage Modal (Tools > Antigravity > Status / Codex > Status)
+    bool aiStatusModalOpen_ { false };
+    std::string aiStatusAgentId_;
+    kitui::RectF aiStatusModalRect_ {};
+    kitui::RectF aiStatusRefreshBtnRect_ {};
+    kitui::RectF aiStatusOpenTermBtnRect_ {};
+    kitui::RectF aiStatusInstallBtnRect_ {};
+    kitui::RectF aiStatusCloseBtnRect_ {};
+
     // Async Build / Problems output (via kitstate::JobLauncher)
     kitstate::JobLauncher buildJobs_;
     mutable std::mutex outputMutex_;
@@ -309,8 +383,11 @@ private:
     bool buildRunning_ { false };
     kitui::SmoothScroll outputScrollY_;
 
-    std::string statusMessage_ { "Ready  |  Ctrl+Space: Autocomplete  |  Click [L>B] to re-dock panels" };
+    std::string statusMessage_ { "Ready  |  Ctrl+Space: Autocomplete" };
+    float lastMouseX_ { -1.0f };
+    float lastMouseY_ { -1.0f };
     bool ctrlHeld_ { false };
+    bool superHeld_ { false };
 };
 
 } // namespace codeblast

@@ -21,48 +21,375 @@ inline bool isIdentStart(char c) noexcept {
     return std::isalpha(u) != 0 || c == '_';
 }
 
-// Standard CodeBlast syntax palette
+// Semantic CodeBlast syntax span builders (tokenKind maps to active Theme::syntax;
+// RGBA values provide sensible dark-theme defaults for backwards compatibility).
 struct Palette {
-    static constexpr CodeBlastStyleSpan make(size_t start, size_t len, uint8_t r, uint8_t g, uint8_t b, uint8_t ul = 0) {
-        return { start, len, r, g, b, 255, ul };
+    static constexpr CodeBlastStyleSpan make(
+        size_t start, size_t len, uint8_t r, uint8_t g, uint8_t b,
+        CodeBlastTokenKind kind, uint8_t ul = 0
+    ) {
+        return { start, len, r, g, b, 255, ul, static_cast<uint8_t>(kind) };
     }
-    static constexpr CodeBlastStyleSpan keyword(size_t s, size_t l)      { return make(s, l, 192, 132, 252); }
-    static constexpr CodeBlastStyleSpan type(size_t s, size_t l)         { return make(s, l, 56, 189, 248); }
-    static constexpr CodeBlastStyleSpan stringLit(size_t s, size_t l)    { return make(s, l, 134, 239, 172); }
-    static constexpr CodeBlastStyleSpan comment(size_t s, size_t l)      { return make(s, l, 100, 116, 139); }
-    static constexpr CodeBlastStyleSpan number(size_t s, size_t l)       { return make(s, l, 251, 191, 36); }
-    static constexpr CodeBlastStyleSpan preprocessor(size_t s, size_t l) { return make(s, l, 244, 114, 182); }
-    static constexpr CodeBlastStyleSpan function(size_t s, size_t l)     { return make(s, l, 96, 165, 250); }
-    static constexpr CodeBlastStyleSpan plain(size_t s, size_t l)        { return make(s, l, 241, 245, 249); }
+    static constexpr CodeBlastStyleSpan keyword(size_t s, size_t l)      { return make(s, l, 198, 120, 221, CODEBLAST_TOKEN_KEYWORD); }
+    static constexpr CodeBlastStyleSpan type(size_t s, size_t l)         { return make(s, l, 78,  201, 176, CODEBLAST_TOKEN_TYPE); }
+    static constexpr CodeBlastStyleSpan stringLit(size_t s, size_t l)    { return make(s, l, 152, 195, 121, CODEBLAST_TOKEN_STRING); }
+    static constexpr CodeBlastStyleSpan comment(size_t s, size_t l)      { return make(s, l, 100, 116, 139, CODEBLAST_TOKEN_COMMENT); }
+    static constexpr CodeBlastStyleSpan number(size_t s, size_t l)       { return make(s, l, 229, 192, 123, CODEBLAST_TOKEN_NUMBER); }
+    static constexpr CodeBlastStyleSpan preprocessor(size_t s, size_t l) { return make(s, l, 244, 114, 182, CODEBLAST_TOKEN_PREPROCESSOR); }
+    static constexpr CodeBlastStyleSpan function(size_t s, size_t l)     { return make(s, l, 97,  175, 239, CODEBLAST_TOKEN_FUNCTION); }
+    static constexpr CodeBlastStyleSpan namespaceSym(size_t s, size_t l) { return make(s, l, 209, 154, 102, CODEBLAST_TOKEN_NAMESPACE); }
+    static constexpr CodeBlastStyleSpan property(size_t s, size_t l)     { return make(s, l, 125, 211, 252, CODEBLAST_TOKEN_PROPERTY); }
+    static constexpr CodeBlastStyleSpan constant(size_t s, size_t l)     { return make(s, l, 245, 158, 11,  CODEBLAST_TOKEN_CONSTANT); }
+    static constexpr CodeBlastStyleSpan operatorTok(size_t s, size_t l)  { return make(s, l, 148, 163, 184, CODEBLAST_TOKEN_OPERATOR); }
+    static constexpr CodeBlastStyleSpan plain(size_t s, size_t l)        { return make(s, l, 230, 237, 247, CODEBLAST_TOKEN_PLAIN); }
 };
 
-inline void highlightRuleDriven(
-    std::string_view line,
+enum class SemanticLangFamily : uint8_t {
+    Cpp = 0,
+    Java,
+    Kotlin,
+    Python
+};
+
+inline bool isAllCapsConstant(std::string_view w) noexcept {
+    if (w.size() < 2) return false;
+    bool hasAlpha = false;
+    for (char c : w) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (std::isalpha(u)) {
+            if (!std::isupper(u)) return false;
+            hasAlpha = true;
+        } else if (!std::isdigit(u) && c != '_') {
+            return false;
+        }
+    }
+    return hasAlpha;
+}
+
+inline bool isKPrefixedConstant(std::string_view w) noexcept {
+    return w.size() >= 3 && w[0] == 'k' && std::isupper(static_cast<unsigned char>(w[1])) != 0;
+}
+
+inline bool isPascalCaseType(std::string_view w) noexcept {
+    if (w.size() < 2) return false;
+    if (!std::isupper(static_cast<unsigned char>(w[0]))) return false;
+    bool hasLower = false;
+    for (size_t i = 1; i < w.size(); ++i) {
+        if (std::islower(static_cast<unsigned char>(w[i]))) {
+            hasLower = true;
+            break;
+        }
+    }
+    return hasLower;
+}
+
+// Fast buffer-level pass: extracts declared user types (classes, structs, enums, interfaces,
+// records, typedefs, using/typealias aliases, template type params, and imported type names)
+// plus computes whether `targetLine` starts inside a multi-line /* ... */ block comment.
+inline bool analyzeBufferSemantics(
+    const char* const* lines,
+    size_t lineCount,
+    size_t targetLine,
+    SemanticLangFamily family,
+    std::unordered_set<std::string>& outDeclaredTypes
+) {
+    bool inBlockComment = false;
+    bool startsInBlockComment = false;
+    const bool supportsBlock = (family != SemanticLangFamily::Python);
+
+    auto readIdentAt = [](std::string_view s, size_t pos, size_t& outEnd) -> std::string_view {
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) ++pos;
+        if (pos >= s.size() || !isIdentStart(s[pos])) { outEnd = pos; return {}; }
+        const size_t start = pos++;
+        while (pos < s.size() && isIdentChar(s[pos])) ++pos;
+        outEnd = pos;
+        return s.substr(start, pos - start);
+    };
+
+    for (size_t ln = 0; ln < lineCount; ++ln) {
+        if (ln == targetLine) startsInBlockComment = inBlockComment;
+        if (!lines[ln]) continue;
+        const std::string_view s(lines[ln]);
+        const size_t n = s.size();
+
+        // Track /* ... */ block comments up to targetLine
+        if (supportsBlock && ln < targetLine) {
+            for (size_t i = 0; i < n; ++i) {
+                if (inBlockComment) {
+                    if (i + 1 < n && s[i] == '*' && s[i + 1] == '/') { inBlockComment = false; ++i; }
+                } else {
+                    if (s[i] == '"' || s[i] == '\'') {
+                        const char q = s[i++];
+                        while (i < n) {
+                            if (s[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                            if (s[i] == q) break;
+                            ++i;
+                        }
+                    } else if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') {
+                        break;
+                    } else if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+                        inBlockComment = true;
+                        ++i;
+                    }
+                }
+            }
+        }
+
+        // Extract declared type identifiers from this line
+        size_t i = 0;
+        while (i < n) {
+            if (family != SemanticLangFamily::Python && i + 1 < n && s[i] == '/' && s[i + 1] == '/') break;
+            if (family == SemanticLangFamily::Python && s[i] == '#') break;
+            if (s[i] == '"' || s[i] == '\'') {
+                const char q = s[i++];
+                while (i < n) {
+                    if (s[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                    if (s[i++] == q) break;
+                }
+                continue;
+            }
+            if (!isIdentStart(s[i])) { ++i; continue; }
+            const size_t start = i++;
+            while (i < n && isIdentChar(s[i])) ++i;
+            const std::string_view w = s.substr(start, i - start);
+
+            if (w == "class" || w == "struct" || w == "interface" || w == "union" || w == "record" ||
+                (family == SemanticLangFamily::Kotlin && w == "object")) {
+                size_t nextEnd = i;
+                std::string_view name = readIdentAt(s, i, nextEnd);
+                // Handle C++ macro export attributes like `class EXPORT_API MyClass`
+                if (name == "final" || name == "class" || name == "struct" || isAllCapsConstant(name)) {
+                    const std::string_view second = readIdentAt(s, nextEnd, nextEnd);
+                    if (!second.empty() && second != ":" && second != "{") name = second;
+                }
+                if (!name.empty() && name != "class" && name != "struct" && name != "override") {
+                    outDeclaredTypes.emplace(name);
+                }
+            } else if (w == "enum") {
+                size_t nextEnd = i;
+                std::string_view name = readIdentAt(s, i, nextEnd);
+                if (name == "class" || name == "struct") {
+                    name = readIdentAt(s, nextEnd, nextEnd);
+                }
+                if (!name.empty()) outDeclaredTypes.emplace(name);
+            } else if ((family == SemanticLangFamily::Cpp && w == "using") ||
+                       (family == SemanticLangFamily::Kotlin && w == "typealias")) {
+                size_t nextEnd = i;
+                const std::string_view name = readIdentAt(s, i, nextEnd);
+                size_t eqPos = nextEnd;
+                while (eqPos < n && (s[eqPos] == ' ' || s[eqPos] == '\t')) ++eqPos;
+                if (!name.empty() && eqPos < n && s[eqPos] == '=') {
+                    outDeclaredTypes.emplace(name);
+                }
+            } else if (family == SemanticLangFamily::Cpp && w == "typename") {
+                size_t nextEnd = i;
+                const std::string_view name = readIdentAt(s, i, nextEnd);
+                if (!name.empty()) outDeclaredTypes.emplace(name);
+            } else if (family == SemanticLangFamily::Cpp && w == "typedef") {
+                // Last identifier before ';' is the typedef alias name
+                const size_t semi = s.find(';', i);
+                if (semi != std::string_view::npos && semi > i) {
+                    size_t endPos = semi;
+                    while (endPos > i && (s[endPos - 1] == ' ' || s[endPos - 1] == '\t')) --endPos;
+                    size_t nameStart = endPos;
+                    while (nameStart > i && isIdentChar(s[nameStart - 1])) --nameStart;
+                    if (nameStart < endPos && isIdentStart(s[nameStart])) {
+                        outDeclaredTypes.emplace(s.substr(nameStart, endPos - nameStart));
+                    }
+                }
+            } else if ((family == SemanticLangFamily::Java || family == SemanticLangFamily::Kotlin) && w == "import") {
+                // Extract trailing PascalCase type name from `import a.b.MyType;`
+                size_t endPos = n;
+                while (endPos > i && (s[endPos - 1] == ' ' || s[endPos - 1] == '\t' || s[endPos - 1] == ';')) --endPos;
+                size_t nameStart = endPos;
+                while (nameStart > i && isIdentChar(s[nameStart - 1])) --nameStart;
+                if (nameStart < endPos) {
+                    const std::string_view imp = s.substr(nameStart, endPos - nameStart);
+                    if (isPascalCaseType(imp)) outDeclaredTypes.emplace(imp);
+                }
+            }
+        }
+    }
+    return startsInBlockComment;
+}
+
+inline void highlightSemanticLine(
+    const char* const* lines,
+    size_t lineCount,
+    size_t lineIndex,
+    SemanticLangFamily family,
     std::string_view commentPrefix,
     char preprocPrefix,
     const std::unordered_set<std::string_view>& keywords,
-    const std::unordered_set<std::string_view>& types,
+    const std::unordered_set<std::string_view>& builtinTypes,
     CodeBlastEmitStyleFn emit,
     void* userData
 ) {
-    if (line.empty() || !emit) return;
+    if (!lines || lineIndex >= lineCount || !lines[lineIndex] || !emit) return;
+    const std::string_view line(lines[lineIndex]);
+    if (line.empty()) return;
+
+    std::unordered_set<std::string> declaredTypes;
+    bool inBlockComment = analyzeBufferSemantics(lines, lineCount, lineIndex, family, declaredTypes);
+
     const size_t n = line.size();
-    size_t first = 0;
-    while (first < n && (line[first] == ' ' || line[first] == '\t')) ++first;
-    if (preprocPrefix != 0 && first < n && line[first] == preprocPrefix) {
-        const auto sp = Palette::preprocessor(0, n);
-        emit(&sp, userData);
-        return;
+    const bool supportsBlock = (family != SemanticLangFamily::Python);
+    const bool hasScopeOp = (family == SemanticLangFamily::Cpp);
+
+    auto isKnownType = [&](std::string_view w) -> bool {
+        if (builtinTypes.count(w)) return true;
+        if (declaredTypes.count(std::string(w))) return true;
+        if (isPascalCaseType(w)) return true;
+        return false;
+    };
+
+    // C++ preprocessor lines (#include, #pragma, #define, #ifdef, ...)
+    // Separate the directive (#include) from the included header (<...> / "...") and trailing comments.
+    if (!inBlockComment && family == SemanticLangFamily::Cpp && preprocPrefix != 0) {
+        size_t first = 0;
+        while (first < n && (line[first] == ' ' || line[first] == '\t')) ++first;
+        if (first < n && line[first] == preprocPrefix) {
+            if (first > 0) {
+                const auto ws = Palette::plain(0, first);
+                emit(&ws, userData);
+            }
+            size_t dirEnd = first + 1;
+            while (dirEnd < n && (line[dirEnd] == ' ' || line[dirEnd] == '\t')) ++dirEnd;
+            const size_t nameStart = dirEnd;
+            while (dirEnd < n && isIdentChar(line[dirEnd])) ++dirEnd;
+            const std::string_view dirName = line.substr(nameStart, dirEnd - nameStart);
+
+            const auto dirSp = Palette::preprocessor(first, dirEnd - first);
+            emit(&dirSp, userData);
+
+            size_t p = dirEnd;
+            if (dirName == "include" || dirName == "import") {
+                while (p < n && (line[p] == ' ' || line[p] == '\t')) ++p;
+                if (p > dirEnd) {
+                    const auto ws = Palette::plain(dirEnd, p - dirEnd);
+                    emit(&ws, userData);
+                }
+                if (p < n && (line[p] == '<' || line[p] == '"')) {
+                    const char closeCh = (line[p] == '<') ? '>' : '"';
+                    const size_t hdrStart = p++;
+                    while (p < n && line[p] != closeCh) ++p;
+                    if (p < n && line[p] == closeCh) ++p;
+                    const auto hdrSp = Palette::stringLit(hdrStart, p - hdrStart);
+                    emit(&hdrSp, userData);
+                }
+                if (p < n) {
+                    const size_t cmtPos = line.find("//", p);
+                    if (cmtPos != std::string_view::npos) {
+                        if (cmtPos > p) {
+                            const auto rest = Palette::plain(p, cmtPos - p);
+                            emit(&rest, userData);
+                        }
+                        const auto cmt = Palette::comment(cmtPos, n - cmtPos);
+                        emit(&cmt, userData);
+                    } else {
+                        const auto rest = Palette::plain(p, n - p);
+                        emit(&rest, userData);
+                    }
+                }
+                return;
+            }
+
+            // Other preprocessor directives (#pragma, #define, #if, etc.): highlight rest cleanly
+            if (p < n) {
+                const size_t cmtPos = line.find("//", p);
+                const size_t codeEnd = (cmtPos != std::string_view::npos) ? cmtPos : n;
+                size_t k = p;
+                while (k < codeEnd) {
+                    if (line[k] == '"' || line[k] == '\'') {
+                        const char q = line[k];
+                        const size_t s0 = k++;
+                        while (k < codeEnd) {
+                            if (line[k] == '\\' && k + 1 < codeEnd) { k += 2; continue; }
+                            if (line[k++] == q) break;
+                        }
+                        const auto sp = Palette::stringLit(s0, k - s0);
+                        emit(&sp, userData);
+                    } else if (std::isdigit(static_cast<unsigned char>(line[k]))) {
+                        const size_t s0 = k++;
+                        while (k < codeEnd && (std::isalnum(static_cast<unsigned char>(line[k])) || line[k] == '.' || line[k] == '_')) ++k;
+                        const auto sp = Palette::number(s0, k - s0);
+                        emit(&sp, userData);
+                    } else if (isIdentStart(line[k])) {
+                        const size_t s0 = k++;
+                        while (k < codeEnd && isIdentChar(line[k])) ++k;
+                        const std::string_view w = line.substr(s0, k - s0);
+                        const auto sp = isAllCapsConstant(w) ? Palette::constant(s0, k - s0) : Palette::plain(s0, k - s0);
+                        emit(&sp, userData);
+                    } else {
+                        const size_t s0 = k++;
+                        while (k < codeEnd && !isIdentStart(line[k]) && !std::isdigit(static_cast<unsigned char>(line[k])) &&
+                               line[k] != '"' && line[k] != '\'') {
+                            ++k;
+                        }
+                        const auto sp = Palette::operatorTok(s0, k - s0);
+                        emit(&sp, userData);
+                    }
+                }
+                if (cmtPos != std::string_view::npos) {
+                    const auto cmt = Palette::comment(cmtPos, n - cmtPos);
+                    emit(&cmt, userData);
+                }
+            }
+            return;
+        }
     }
 
     size_t i = 0;
     while (i < n) {
+        // Multi-line /* ... */ block comment continuation
+        if (supportsBlock && inBlockComment) {
+            const size_t start = i;
+            const size_t closePos = line.find("*/", i);
+            if (closePos == std::string_view::npos) {
+                const auto sp = Palette::comment(start, n - start);
+                emit(&sp, userData);
+                break;
+            }
+            i = closePos + 2;
+            inBlockComment = false;
+            const auto sp = Palette::comment(start, i - start);
+            emit(&sp, userData);
+            continue;
+        }
+
+        // Start of /* ... */ block comment
+        if (supportsBlock && i + 1 < n && line[i] == '/' && line[i + 1] == '*') {
+            const size_t start = i;
+            const size_t closePos = line.find("*/", i + 2);
+            if (closePos == std::string_view::npos) {
+                const auto sp = Palette::comment(start, n - start);
+                emit(&sp, userData);
+                break;
+            }
+            i = closePos + 2;
+            const auto sp = Palette::comment(start, i - start);
+            emit(&sp, userData);
+            continue;
+        }
+
+        // Single-line comment (// or #)
         if (!commentPrefix.empty() && i + commentPrefix.size() <= n &&
             line.substr(i, commentPrefix.size()) == commentPrefix) {
             const auto sp = Palette::comment(i, n - i);
             emit(&sp, userData);
             break;
         }
+
+        // Java / Kotlin / Python annotations & decorators (@Override, @Composable, @dataclass)
+        if (family != SemanticLangFamily::Cpp && line[i] == '@' && i + 1 < n && isIdentStart(line[i + 1])) {
+            const size_t start = i++;
+            while (i < n && (isIdentChar(line[i]) || line[i] == '.')) ++i;
+            const auto sp = Palette::preprocessor(start, i - start);
+            emit(&sp, userData);
+            continue;
+        }
+
+        // String / character literals
         if (line[i] == '"' || line[i] == '\'') {
             const char q = line[i];
             const size_t start = i++;
@@ -74,6 +401,8 @@ inline void highlightRuleDriven(
             emit(&sp, userData);
             continue;
         }
+
+        // Numeric literals
         if (std::isdigit(static_cast<unsigned char>(line[i]))) {
             const size_t start = i++;
             while (i < n && (std::isalnum(static_cast<unsigned char>(line[i])) || line[i] == '.' || line[i] == '_')) ++i;
@@ -81,25 +410,127 @@ inline void highlightRuleDriven(
             emit(&sp, userData);
             continue;
         }
+
+        // Identifiers & qualified chains (e.g. std::cout, std::string, demo::Greeter, System.out)
         if (isIdentStart(line[i])) {
-            const size_t start = i++;
+            const size_t start = i;
+            // Check if preceded by '.' or '->' (member access)
+            bool afterMemberOp = false;
+            if (start >= 1 && line[start - 1] == '.') {
+                afterMemberOp = true;
+            } else if (start >= 2 && line[start - 2] == '-' && line[start - 1] == '>') {
+                afterMemberOp = true;
+            }
+
             while (i < n && isIdentChar(line[i])) ++i;
-            const std::string_view word = line.substr(start, i - start);
+            const std::string_view firstWord = line.substr(start, i - start);
+
+            // C++ qualified chain: `ns::sym` or `a::b::c` colored as ONE unified span!
+            if (hasScopeOp && !keywords.count(firstWord) && i + 2 < n && line[i] == ':' && line[i + 1] == ':' && isIdentStart(line[i + 2])) {
+                size_t chainEnd = i;
+                std::string_view leaf = firstWord;
+                while (chainEnd + 2 < n && line[chainEnd] == ':' && line[chainEnd + 1] == ':' && isIdentStart(line[chainEnd + 2])) {
+                    chainEnd += 2;
+                    const size_t segStart = chainEnd;
+                    while (chainEnd < n && isIdentChar(line[chainEnd])) ++chainEnd;
+                    leaf = line.substr(segStart, chainEnd - segStart);
+                }
+                i = chainEnd;
+                size_t look = i;
+                while (look < n && (line[look] == ' ' || line[look] == '\t')) ++look;
+                const bool followedByParen = (look < n && line[look] == '(');
+                const bool followedByTemplate = (look < n && line[look] == '<' &&
+                    !(look + 1 < n && (line[look + 1] == '<' || line[look + 1] == '=')));
+
+                CodeBlastStyleSpan sp = Palette::namespaceSym(start, i - start);
+                if (isKnownType(leaf) || (followedByTemplate && !followedByParen)) {
+                    sp = Palette::type(start, i - start);
+                } else if (followedByParen) {
+                    sp = Palette::function(start, i - start);
+                } else if (isAllCapsConstant(leaf) || isKPrefixedConstant(leaf)) {
+                    sp = Palette::constant(start, i - start);
+                }
+                emit(&sp, userData);
+                continue;
+            }
+
+            // Java/Kotlin `System.out` / `System.err` / `System.in` as ONE unified span
+            if ((family == SemanticLangFamily::Java || family == SemanticLangFamily::Kotlin) &&
+                firstWord == "System" && i + 1 < n && line[i] == '.' && isIdentStart(line[i + 1])) {
+                size_t segEnd = i + 1;
+                while (segEnd < n && isIdentChar(line[segEnd])) ++segEnd;
+                const std::string_view member = line.substr(i + 1, segEnd - (i + 1));
+                if (member == "out" || member == "err" || member == "in") {
+                    i = segEnd;
+                    const auto sp = Palette::namespaceSym(start, i - start);
+                    emit(&sp, userData);
+                    continue;
+                }
+            }
+
+            // Standard single-identifier semantic classification
+            size_t look = i;
+            while (look < n && (line[look] == ' ' || line[look] == '\t')) ++look;
+            const bool followedByParen = (look < n && line[look] == '(');
+
             CodeBlastStyleSpan sp = Palette::plain(start, i - start);
-            if (keywords.count(word)) sp = Palette::keyword(start, i - start);
-            else if (types.count(word)) sp = Palette::type(start, i - start);
-            else if (i < n && line[i] == '(') sp = Palette::function(start, i - start);
+            if (keywords.count(firstWord)) {
+                sp = Palette::keyword(start, i - start);
+            } else if (builtinTypes.count(firstWord) || declaredTypes.count(std::string(firstWord))) {
+                sp = Palette::type(start, i - start);
+            } else if (isAllCapsConstant(firstWord) || isKPrefixedConstant(firstWord)) {
+                sp = Palette::constant(start, i - start);
+            } else if (isPascalCaseType(firstWord)) {
+                sp = Palette::type(start, i - start);
+            } else if (followedByParen) {
+                sp = Palette::function(start, i - start);
+            } else if (afterMemberOp) {
+                sp = Palette::property(start, i - start);
+            } else if (family == SemanticLangFamily::Cpp &&
+                       ((firstWord.size() >= 2 && firstWord.back() == '_') ||
+                        (firstWord.size() >= 3 && firstWord[0] == 'm' && firstWord[1] == '_'))) {
+                sp = Palette::property(start, i - start);
+            }
             emit(&sp, userData);
             continue;
         }
+
+        // Whitespace
+        if (line[i] == ' ' || line[i] == '\t') {
+            const size_t start = i++;
+            while (i < n && (line[i] == ' ' || line[i] == '\t')) ++i;
+            const auto sp = Palette::plain(start, i - start);
+            emit(&sp, userData);
+            continue;
+        }
+
+        // Operators & punctuation
         const size_t start = i++;
         while (i < n && !isIdentStart(line[i]) && !std::isdigit(static_cast<unsigned char>(line[i])) &&
-               line[i] != '"' && line[i] != '\'' && line[i] != '/' && line[i] != '#') {
+               line[i] != '"' && line[i] != '\'' && line[i] != '/' && line[i] != '#' &&
+               line[i] != '@' && line[i] != ' ' && line[i] != '\t') {
             ++i;
         }
-        const auto sp = Palette::plain(start, i - start);
+        const auto sp = Palette::operatorTok(start, i - start);
         emit(&sp, userData);
     }
+}
+
+// Single-line wrapper (delegates to semantic highlighter with a 1-line buffer)
+inline void highlightRuleDriven(
+    std::string_view line,
+    std::string_view commentPrefix,
+    char preprocPrefix,
+    const std::unordered_set<std::string_view>& keywords,
+    const std::unordered_set<std::string_view>& types,
+    CodeBlastEmitStyleFn emit,
+    void* userData,
+    SemanticLangFamily family = SemanticLangFamily::Cpp
+) {
+    if (line.empty() || !emit) return;
+    std::string owned(line);
+    const char* ptr = owned.c_str();
+    highlightSemanticLine(&ptr, 1, 0, family, commentPrefix, preprocPrefix, keywords, types, emit, userData);
 }
 
 // Smart double-click selection shared by brace-based language plugins:

@@ -67,6 +67,9 @@ public:
     kit2d::Color accentColor() const noexcept { return accentColor_; }
     kitui::TerminalView& terminal() noexcept { return ptyTerminal_; }
 
+    bool handleHeaderControls(kitui::RectF headerRect, kitui::RectF layoutBtnRect, const kit2d::EventFrame& frame);
+    void renderHeaderControls(kit2d::Graphics& g, const kitui::Theme& theme, kitui::RectF headerRect, kitui::RectF layoutBtnRect);
+
     bool handleFrame(kitui::RectF viewport, const kit2d::EventFrame& frame, bool hasFocus);
     void render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::RectF viewport, bool hasFocus);
 

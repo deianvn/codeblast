@@ -66,6 +66,7 @@ public:
     void closeDependencyDialog() noexcept { depDialogId_.clear(); }
     void setCanReturnToWorkspace(bool canReturn) noexcept { canReturnToWorkspace_ = canReturn; }
     bool canReturnToWorkspace() const noexcept { return canReturnToWorkspace_; }
+    void setTopBarRightInset(float px) noexcept { topBarRightInset_ = px < 0.0f ? 0.0f : px; }
 
     std::optional<ArchAction> handleFrame(kitui::RectF viewport, const kit2d::EventFrame& frame);
     void render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::RectF viewport);
@@ -104,6 +105,7 @@ private:
     std::string focusedComponentId_;
     std::string depDialogId_;
     bool canReturnToWorkspace_ { false };
+    float topBarRightInset_ { 0.0f };
 
     kitui::SmoothScroll scrollY_;
     float maxScrollY_ { 0.0f };

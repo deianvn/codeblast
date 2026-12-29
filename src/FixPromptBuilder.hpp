@@ -23,7 +23,7 @@ struct FixTarget {
 class FixPromptBuilder {
 public:
     static constexpr const char* kDefaultPrefix =
-        "As a senior software developer, fix the following issue cleanly, preserve existing behavior, and make no mistakes.";
+        "As a senior software developer, fix the following issue cleanly and preserve existing behavior.";
 
     // Builds an AI-ready fix prompt from a code diagnostic + surrounding file lines.
     static std::string buildCodeFixPrompt(

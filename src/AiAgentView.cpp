@@ -11,10 +11,6 @@
 namespace codeblast {
 namespace {
 
-void setColor(kit2d::Graphics& g, kit2d::Color c) {
-    g.setColor(c.r, c.g, c.b, c.a);
-}
-
 bool commandExistsOnPath(const std::string& cmd) {
     if (cmd.empty()) return false;
 #if defined(_WIN32)
@@ -180,73 +176,61 @@ void AiAgentView::sendPrompt(const std::string& prompt) {
     ptyTerminal_.writeInput(prompt + "\n");
 }
 
-bool AiAgentView::handleFrame(kitui::RectF viewport, const kit2d::EventFrame& frame, bool hasFocus) {
-    ensureStarted();
+bool AiAgentView::handleHeaderControls(kitui::RectF headerRect, kitui::RectF layoutBtnRect, const kit2d::EventFrame& frame) {
+    if (cliAvailable_) return false;
+    const float btnH = layoutBtnRect.h > 0.0f ? layoutBtnRect.h : std::max(18.0f, headerRect.h - 8.0f);
+    const float btnY = layoutBtnRect.h > 0.0f ? layoutBtnRect.y : (headerRect.y + 4.0f);
+    usageRefreshBtnRect_ = { layoutBtnRect.x - 66.0f - 6.0f, btnY, 66.0f, btnH };
+    installBtnRect_ = canAutoInstall()
+        ? kitui::RectF { usageRefreshBtnRect_.x - 84.0f - 6.0f, btnY, 84.0f, btnH }
+        : kitui::RectF {};
 
-    if (!cliAvailable_) {
-        for (const auto& ptrInput : frame.pointerEvents) {
-            if (const auto* ptr = std::get_if<kit2d::PointerEvent>(&ptrInput)) {
-                if (!viewport.contains(ptr->x, ptr->y) || !ptr->leftClick) continue;
-                if (canAutoInstall() && installBtnRect_.contains(ptr->x, ptr->y)) {
-                    installCli();
-                    return true;
+    for (const auto& ptrInput : frame.pointerEvents) {
+        if (const auto* ptr = std::get_if<kit2d::PointerEvent>(&ptrInput)) {
+            if (!ptr->leftClick) continue;
+            if (canAutoInstall() && installBtnRect_.contains(ptr->x, ptr->y)) {
+                installCli();
+                return true;
+            }
+            if (usageRefreshBtnRect_.contains(ptr->x, ptr->y)) {
+                checkCliAvailability();
+                refreshUsage();
+                if (cliAvailable_) {
+                    restart();
                 }
-                if (usageRefreshBtnRect_.contains(ptr->x, ptr->y)) {
-                    checkCliAvailability();
-                    refreshUsage();
-                    if (cliAvailable_) {
-                        restart();
-                    }
-                    return true;
-                }
+                return true;
             }
         }
     }
+    return false;
+}
 
-    const float topUsed = cliAvailable_ ? 0.0f : 32.0f;
-    const kitui::RectF termRect { viewport.x, viewport.y + topUsed, viewport.w, std::max(0.0f, viewport.h - topUsed) };
-    return ptyTerminal_.handleFrame(termRect, frame, hasFocus);
+void AiAgentView::renderHeaderControls(kit2d::Graphics& g, const kitui::Theme& theme, kitui::RectF headerRect, kitui::RectF layoutBtnRect) {
+    installBtnRect_ = {};
+    restartBtnRect_ = {};
+    usageRefreshBtnRect_ = {};
+    if (cliAvailable_) return;
+
+    const float btnH = layoutBtnRect.h > 0.0f ? layoutBtnRect.h : std::max(18.0f, headerRect.h - 8.0f);
+    const float btnY = layoutBtnRect.h > 0.0f ? layoutBtnRect.y : (headerRect.y + 4.0f);
+    usageRefreshBtnRect_ = { layoutBtnRect.x - 66.0f - 6.0f, btnY, 66.0f, btnH };
+    kitui::draw::drawButton(g, theme, usageRefreshBtnRect_, "Refresh", kitui::ButtonVariant::Secondary, false, true);
+
+    if (canAutoInstall()) {
+        installBtnRect_ = { usageRefreshBtnRect_.x - 84.0f - 6.0f, btnY, 84.0f, btnH };
+        kitui::draw::drawButton(g, theme, installBtnRect_, "Install CLI", kitui::ButtonVariant::Primary, false, true);
+    }
+}
+
+bool AiAgentView::handleFrame(kitui::RectF viewport, const kit2d::EventFrame& frame, bool hasFocus) {
+    ensureStarted();
+    return ptyTerminal_.handleFrame(viewport, frame, hasFocus);
 }
 
 void AiAgentView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::RectF viewport, bool hasFocus) {
     if (viewport.w <= 0.0f || viewport.h <= 0.0f) return;
     ensureStarted();
-
-    installBtnRect_ = {};
-    restartBtnRect_ = {};
-    usageRefreshBtnRect_ = {};
-
-    float topUsed = 0.0f;
-    if (!cliAvailable_) {
-        // Show install controls ONLY when the CLI is not installed.
-        topUsed = 32.0f;
-        const kitui::RectF bar { viewport.x, viewport.y, viewport.w, topUsed };
-        setColor(g, theme.surfaceElevated);
-        g.fillRect(kitui::draw::toIntRect(bar));
-        setColor(g, theme.border);
-        g.fillRect(kitui::draw::toIntRect({ bar.x, bar.bottom() - 1.0f, bar.w, 1.0f }));
-
-        usageRefreshBtnRect_ = { bar.right() - 78.0f, bar.y + 4.0f, 70.0f, 24.0f };
-        kitui::draw::drawButton(g, theme, usageRefreshBtnRect_, "Refresh", kitui::ButtonVariant::Secondary, false, true);
-
-        float textRight = usageRefreshBtnRect_.x - 10.0f;
-        if (canAutoInstall()) {
-            installBtnRect_ = { usageRefreshBtnRect_.x - 106.0f, bar.y + 4.0f, 98.0f, 24.0f };
-            kitui::draw::drawButton(g, theme, installBtnRect_, "Install CLI", kitui::ButtonVariant::Primary, false, true);
-            textRight = installBtnRect_.x - 10.0f;
-        }
-
-        kitui::draw::drawTextFitted(
-            g, displayName_ + " CLI (" + cliCommand_ + ") not installed",
-            static_cast<int>(bar.x) + 10, static_cast<int>(bar.y) + 9,
-            static_cast<int>(std::max(60.0f, textRight - bar.x - 10.0f)),
-            1, kit2d::Color { 251, 191, 36, 255 }
-        );
-    }
-
-    // Clean full-panel PTY terminal (only DockLayout's title bar sits above it when installed)
-    const kitui::RectF termRect { viewport.x, viewport.y + topUsed, viewport.w, std::max(0.0f, viewport.h - topUsed) };
-    ptyTerminal_.render(g, theme, termRect, hasFocus);
+    ptyTerminal_.render(g, theme, viewport, hasFocus);
 }
 
 } // namespace codeblast

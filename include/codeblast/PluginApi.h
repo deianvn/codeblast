@@ -15,6 +15,22 @@ extern "C" {
 #define CODEBLAST_PLUGIN_EXPORT __attribute__((visibility("default")))
 #endif
 
+typedef enum CodeBlastTokenKind {
+    CODEBLAST_TOKEN_CUSTOM       = 0,  // use explicit r,g,b,a from span
+    CODEBLAST_TOKEN_PLAIN        = 1,
+    CODEBLAST_TOKEN_KEYWORD      = 2,
+    CODEBLAST_TOKEN_TYPE         = 3,  // primitives (int, float) & user types (MyClass, std::string)
+    CODEBLAST_TOKEN_FUNCTION     = 4,
+    CODEBLAST_TOKEN_STRING       = 5,
+    CODEBLAST_TOKEN_COMMENT      = 6,
+    CODEBLAST_TOKEN_NUMBER       = 7,
+    CODEBLAST_TOKEN_PREPROCESSOR = 8,
+    CODEBLAST_TOKEN_NAMESPACE    = 9,  // qualified symbols like std::cout, System.out
+    CODEBLAST_TOKEN_PROPERTY     = 10, // member/field access (obj.field, ptr->member, field_)
+    CODEBLAST_TOKEN_CONSTANT     = 11, // UPPER_CASE or kCamelCase constants
+    CODEBLAST_TOKEN_OPERATOR     = 12
+} CodeBlastTokenKind;
+
 typedef struct CodeBlastStyleSpan {
     size_t startCol;
     size_t length;
@@ -23,6 +39,7 @@ typedef struct CodeBlastStyleSpan {
     uint8_t b;
     uint8_t a;
     uint8_t underline;
+    uint8_t tokenKind; // CodeBlastTokenKind; 0 = use explicit RGBA, non-zero = map via active Theme syntax palette
 } CodeBlastStyleSpan;
 
 typedef struct CodeBlastRange {
@@ -80,6 +97,12 @@ typedef void (*CodeBlastEmitArchNodeFn)(const CodeBlastArchNode* node, void* use
 typedef void (*CodeBlastEmitArchEdgeFn)(const CodeBlastArchEdge* edge, void* userData);
 typedef void (*CodeBlastEmitDiagnosticFn)(const CodeBlastDiagnostic* diag, void* userData);
 
+typedef struct CodeBlastFileTemplate {
+    const char* id;         // e.g. "cpp/class", "java/class", "kotlin/data_class"
+    const char* label;      // e.g. "C++ Class (.hpp + .cpp)"
+    const char* defaultExt; // e.g. ".hpp", ".java", ".kt", ".py"
+} CodeBlastFileTemplate;
+
 typedef struct CodeBlastLanguagePlugin {
     const char* languageId;    // e.g. "cpp", "kotlin", "python"
     const char* displayName;   // e.g. "C++20", "Kotlin", "Python"
@@ -120,6 +143,32 @@ typedef struct CodeBlastLanguagePlugin {
         size_t cursorCol,
         const char* prefix,
         CodeBlastEmitCompletionFn emit,
+        void* userData
+    );
+
+    // Optional plugin-provided file creation templates (e.g. C++ Class, Java Interface, Kotlin Data Class).
+    size_t (*listFileTemplates)(
+        CodeBlastFileTemplate* outTemplates,
+        size_t maxTemplates
+    );
+
+    // Generates the file(s) for `templateId` & `symbolName` inside `targetDir`.
+    // Writes the primary created file path into `outPrimaryFile` and returns 1 on success, 0 on failure.
+    int (*generateFileTemplate)(
+        const char* templateId,
+        const char* symbolName,
+        const char* targetDir,
+        char* outPrimaryFile,
+        size_t maxPrimaryFile
+    );
+
+    // Optional buffer-aware semantic highlighter: receives the full buffer and target line index
+    // so the plugin can parse declared classes/structs/enums/typedefs/aliases and multi-line comments.
+    void (*highlightLineInContext)(
+        const char* const* lines,
+        size_t lineCount,
+        size_t lineIndex,
+        CodeBlastEmitStyleFn emit,
         void* userData
     );
 } CodeBlastLanguagePlugin;

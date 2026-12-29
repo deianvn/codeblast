@@ -1,6 +1,11 @@
 #include "codeblast/PluginApi.h"
 #include "PluginHelpers.hpp"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string_view>
 #include <unordered_set>
 
@@ -17,12 +22,31 @@ const std::unordered_set<std::string_view>& ktKeywords() {
     return kKeywords;
 }
 
-void ktHighlightLine(const char* line, size_t len, CodeBlastEmitStyleFn emit, void* userData) {
+const std::unordered_set<std::string_view>& ktTypes() {
     static const std::unordered_set<std::string_view> kTypes {
-        "Any", "Boolean", "Byte", "Char", "Double", "Float", "Int", "List", "Long", "Map",
-        "MutableList", "StateFlow", "String", "Unit"
+        "Any", "Array", "Boolean", "Byte", "Char", "Double", "Float", "Flow", "Int",
+        "List", "Long", "Map", "MutableList", "MutableMap", "MutableSet", "MutableStateFlow",
+        "Nothing", "Pair", "Result", "Set", "Short", "StateFlow", "String", "Triple", "Unit"
     };
-    codeblast::plugin_util::highlightRuleDriven({ line, len }, "//", '@', ktKeywords(), kTypes, emit, userData);
+    return kTypes;
+}
+
+void ktHighlightLine(const char* line, size_t len, CodeBlastEmitStyleFn emit, void* userData) {
+    codeblast::plugin_util::highlightRuleDriven(
+        { line, len }, "//", '@', ktKeywords(), ktTypes(), emit, userData,
+        codeblast::plugin_util::SemanticLangFamily::Kotlin
+    );
+}
+
+void ktHighlightLineInContext(
+    const char* const* lines, size_t lineCount, size_t lineIndex,
+    CodeBlastEmitStyleFn emit, void* userData
+) {
+    codeblast::plugin_util::highlightSemanticLine(
+        lines, lineCount, lineIndex,
+        codeblast::plugin_util::SemanticLangFamily::Kotlin,
+        "//", '@', ktKeywords(), ktTypes(), emit, userData
+    );
 }
 
 static constexpr CodeBlastCompletion kKtBuiltins[] = {
@@ -66,6 +90,52 @@ void ktCompleteInContext(
     );
 }
 
+std::string inferKotlinPackage(const std::filesystem::path& dir) {
+    const std::string s = dir.generic_string();
+    for (const char* marker : { "/src/main/kotlin/", "/src/main/java/", "/src/test/kotlin/", "/kotlin/" }) {
+        if (const auto pos = s.find(marker); pos != std::string::npos) {
+            std::string pkg = s.substr(pos + std::strlen(marker));
+            while (!pkg.empty() && pkg.back() == '/') pkg.pop_back();
+            std::replace(pkg.begin(), pkg.end(), '/', '.');
+            return pkg;
+        }
+    }
+    return {};
+}
+
+size_t ktListTemplates(CodeBlastFileTemplate* out, size_t maxOut) {
+    static constexpr CodeBlastFileTemplate kTemplates[] = {
+        { "kotlin/class",      "Kotlin Class",      ".kt" },
+        { "kotlin/data_class", "Kotlin Data Class", ".kt" },
+    };
+    const size_t n = std::min(maxOut, std::size(kTemplates));
+    for (size_t i = 0; i < n; ++i) out[i] = kTemplates[i];
+    return n;
+}
+
+int ktGenerateTemplate(const char* templateId, const char* symbolName, const char* targetDir, char* outPrimary, size_t maxPrimary) {
+    if (!templateId || !symbolName || !*symbolName || !targetDir) return 0;
+    const std::string tid(templateId);
+    const std::string name(symbolName);
+    const std::filesystem::path dir(targetDir);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const auto file = dir / (name + ".kt");
+    std::ofstream f(file);
+    if (!f) return 0;
+    const std::string pkg = inferKotlinPackage(dir);
+    if (!pkg.empty()) f << "package " << pkg << "\n\n";
+    if (tid == "kotlin/data_class") {
+        f << "data class " << name << "(\n    val id: String\n)\n";
+    } else {
+        f << "class " << name << " {\n}\n";
+    }
+    if (outPrimary && maxPrimary > 0) {
+        std::snprintf(outPrimary, maxPrimary, "%s", file.string().c_str());
+    }
+    return 1;
+}
+
 const CodeBlastLanguagePlugin kKotlinLang {
     "kotlin",
     "Kotlin (Plugin)",
@@ -74,7 +144,10 @@ const CodeBlastLanguagePlugin kKotlinLang {
     &ktHighlightLine,
     &codeblast::plugin_util::smartDoubleClickBraceLanguage,
     &ktComplete,
-    &ktCompleteInContext
+    &ktCompleteInContext,
+    &ktListTemplates,
+    &ktGenerateTemplate,
+    &ktHighlightLineInContext
 };
 
 const CodeBlastPluginDescriptor kDescriptor {

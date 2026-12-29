@@ -1,6 +1,11 @@
 #include "codeblast/PluginApi.h"
 #include "PluginHelpers.hpp"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string_view>
 #include <unordered_set>
 
@@ -17,13 +22,37 @@ const std::unordered_set<std::string_view>& cppKeywords() {
     return kKeywords;
 }
 
-void cppHighlightLine(const char* line, size_t len, CodeBlastEmitStyleFn emit, void* userData) {
+const std::unordered_set<std::string_view>& cppTypes() {
     static const std::unordered_set<std::string_view> kTypes {
-        "bool", "char", "double", "float", "int", "long", "short", "unsigned", "void",
-        "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int32_t", "int64_t",
-        "string", "string_view", "vector", "optional", "unique_ptr", "shared_ptr", "span"
+        "bool", "char", "char8_t", "char16_t", "char32_t", "wchar_t",
+        "double", "float", "int", "long", "short", "signed", "unsigned", "void",
+        "size_t", "ptrdiff_t", "ssize_t", "intptr_t", "uintptr_t",
+        "int8_t", "int16_t", "int32_t", "int64_t",
+        "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+        "string", "string_view", "vector", "array", "deque", "list", "map", "set",
+        "unordered_map", "unordered_set", "pair", "tuple", "variant", "any",
+        "optional", "unique_ptr", "shared_ptr", "weak_ptr", "span", "function",
+        "mutex", "thread", "atomic", "path", "ostream", "istream", "fstream", "stringstream"
     };
-    codeblast::plugin_util::highlightRuleDriven({ line, len }, "//", '#', cppKeywords(), kTypes, emit, userData);
+    return kTypes;
+}
+
+void cppHighlightLine(const char* line, size_t len, CodeBlastEmitStyleFn emit, void* userData) {
+    codeblast::plugin_util::highlightRuleDriven(
+        { line, len }, "//", '#', cppKeywords(), cppTypes(), emit, userData,
+        codeblast::plugin_util::SemanticLangFamily::Cpp
+    );
+}
+
+void cppHighlightLineInContext(
+    const char* const* lines, size_t lineCount, size_t lineIndex,
+    CodeBlastEmitStyleFn emit, void* userData
+) {
+    codeblast::plugin_util::highlightSemanticLine(
+        lines, lineCount, lineIndex,
+        codeblast::plugin_util::SemanticLangFamily::Cpp,
+        "//", '#', cppKeywords(), cppTypes(), emit, userData
+    );
 }
 
 static constexpr CodeBlastCompletion kCppBuiltins[] = {
@@ -67,6 +96,60 @@ void cppCompleteInContext(
     );
 }
 
+size_t cppListTemplates(CodeBlastFileTemplate* out, size_t maxOut) {
+    static constexpr CodeBlastFileTemplate kTemplates[] = {
+        { "cpp/class",  "C++ Class (.hpp + .cpp)", ".hpp" },
+        { "cpp/header", "C++ Header (.hpp)",       ".hpp" },
+        { "cpp/source", "C++ Source (.cpp)",       ".cpp" },
+    };
+    const size_t n = std::min(maxOut, std::size(kTemplates));
+    for (size_t i = 0; i < n; ++i) out[i] = kTemplates[i];
+    return n;
+}
+
+int cppGenerateTemplate(const char* templateId, const char* symbolName, const char* targetDir, char* outPrimary, size_t maxPrimary) {
+    if (!templateId || !symbolName || !*symbolName || !targetDir) return 0;
+    const std::string tid(templateId);
+    const std::string name(symbolName);
+    const std::filesystem::path dir(targetDir);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    std::filesystem::path primary;
+    if (tid == "cpp/class") {
+        const auto hpp = dir / (name + ".hpp");
+        const auto cpp = dir / (name + ".cpp");
+        {
+            std::ofstream f(hpp);
+            if (!f) return 0;
+            f << "#pragma once\n\nclass " << name << " {\npublic:\n    " << name << "() = default;\n    ~" << name << "() = default;\n\nprivate:\n};\n";
+        }
+        {
+            std::ofstream f(cpp);
+            if (f) {
+                f << "#include \"" << name << ".hpp\"\n";
+            }
+        }
+        primary = hpp;
+    } else if (tid == "cpp/header") {
+        primary = dir / (name.find('.') != std::string::npos ? name : (name + ".hpp"));
+        std::ofstream f(primary);
+        if (!f) return 0;
+        f << "#pragma once\n\n";
+    } else if (tid == "cpp/source") {
+        primary = dir / (name.find('.') != std::string::npos ? name : (name + ".cpp"));
+        std::ofstream f(primary);
+        if (!f) return 0;
+        f << "// " << primary.filename().string() << "\n";
+    } else {
+        return 0;
+    }
+    if (outPrimary && maxPrimary > 0) {
+        std::snprintf(outPrimary, maxPrimary, "%s", primary.string().c_str());
+    }
+    return 1;
+}
+
 const CodeBlastLanguagePlugin kCppLang {
     "cpp",
     "C++20 (Plugin)",
@@ -75,7 +158,10 @@ const CodeBlastLanguagePlugin kCppLang {
     &cppHighlightLine,
     &codeblast::plugin_util::smartDoubleClickBraceLanguage,
     &cppComplete,
-    &cppCompleteInContext
+    &cppCompleteInContext,
+    &cppListTemplates,
+    &cppGenerateTemplate,
+    &cppHighlightLineInContext
 };
 
 const CodeBlastPluginDescriptor kDescriptor {

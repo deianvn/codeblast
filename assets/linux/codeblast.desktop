@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CodeBlast
+Comment=High-speed AI-assisted C++/multi-language IDE with Architecture Graph view
+Exec=codeblast %F
+Icon=codeblast
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=CodeBlast
