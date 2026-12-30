@@ -7,6 +7,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #include <unordered_set>
@@ -399,6 +402,7 @@ std::string buildGitFileDiff(const LiveChangedFile& file, bool ignoreWhitespace)
 LiveChangesView::LiveChangesView(std::filesystem::path workspaceRoot)
     : workspaceRoot_(std::move(workspaceRoot)) {
     if (!workspaceRoot_.empty()) {
+        loadSavedSessionsFromDisk();
         captureSessionBaselineAsync();
     }
 }
@@ -410,6 +414,12 @@ LiveChangesView::~LiveChangesView() {
 void LiveChangesView::setWorkspaceRoot(const std::filesystem::path& root) {
     workspaceRoot_ = root;
     changedFiles_.clear();
+    savedSessions_.clear();
+    viewingArchivedIdx_.reset();
+    gitRevisions_.clear();
+    viewingGitRevIdx_.reset();
+    activeGitRevisionSession_.reset();
+    historyMenuOpen_ = false;
     deferredSortedFiles_.clear();
     hasDeferredOrder_ = false;
     selectedFileKey_.clear();
@@ -428,6 +438,7 @@ void LiveChangesView::setWorkspaceRoot(const std::filesystem::path& root) {
         sessionBaselineReady_ = false;
     }
     if (!workspaceRoot_.empty()) {
+        loadSavedSessionsFromDisk();
         captureSessionBaselineAsync();
     }
 }
@@ -446,6 +457,470 @@ void LiveChangesView::ensureBaselineCaptured() {
 }
 
 void LiveChangesView::pollNow() {
+    triggerPoll();
+}
+
+const std::vector<LiveChangedFile>& LiveChangesView::displayedFiles() const noexcept {
+    if (mode_ == Mode::Git && viewingGitRevIdx_.has_value() && activeGitRevisionSession_.has_value()) {
+        return activeGitRevisionSession_->files;
+    }
+    if (mode_ == Mode::Session && viewingArchivedIdx_.has_value() && *viewingArchivedIdx_ < savedSessions_.size()) {
+        return savedSessions_[*viewingArchivedIdx_].files;
+    }
+    return changedFiles_;
+}
+
+void LiveChangesView::refreshGitRevisionsAsync() {
+    const auto wsRoot = workspaceRoot_;
+    if (wsRoot.empty()) return;
+    jobs_.launch(
+        "live_changes/git_revisions",
+        kitstate::LaunchStrategy::Latest,
+        [this, wsRoot](std::stop_token) {
+            std::vector<GitRevisionEntry> out;
+            std::error_code ec;
+            std::filesystem::path repo;
+            if (std::filesystem::exists(wsRoot / ".git", ec)) {
+                repo = wsRoot;
+            } else if (std::filesystem::is_directory(wsRoot, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(wsRoot, ec)) {
+                    if (!entry.is_symlink(ec) && entry.is_directory(ec) &&
+                        std::filesystem::exists(entry.path() / ".git", ec)) {
+                        repo = entry.path();
+                        break;
+                    }
+                }
+            }
+            if (!repo.empty()) {
+                const std::string logOut = runCommandCapture(
+                    "git -C " + shellQuote(repo.string()) +
+                    " log -n 25 --pretty=format:%h%x1f%s%x1f%cr 2>/dev/null"
+                );
+                std::size_t pos = 0;
+                while (pos < logOut.size()) {
+                    const auto nl = logOut.find('\n', pos);
+                    std::string line = (nl == std::string::npos) ? logOut.substr(pos) : logOut.substr(pos, nl - pos);
+                    pos = (nl == std::string::npos) ? logOut.size() : (nl + 1);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    const auto f1 = line.find('\x1f');
+                    const auto f2 = (f1 == std::string::npos) ? std::string::npos : line.find('\x1f', f1 + 1);
+                    if (f1 != std::string::npos && f2 != std::string::npos) {
+                        GitRevisionEntry r;
+                        r.shortHash = line.substr(0, f1);
+                        r.subject = line.substr(f1 + 1, f2 - f1 - 1);
+                        r.relTime = line.substr(f2 + 1);
+                        r.repoRoot = repo;
+                        if (!r.shortHash.empty()) out.push_back(std::move(r));
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            pendingGitRevisions_ = std::move(out);
+        }
+    );
+}
+
+void LiveChangesView::loadGitRevisionAsync(const GitRevisionEntry& rev) {
+    const auto wsRoot = workspaceRoot_;
+    const bool ignWs = ignoreWhitespace_;
+    jobs_.launch(
+        "live_changes/git_rev_detail",
+        kitstate::LaunchStrategy::Latest,
+        [this, wsRoot, rev, ignWs](std::stop_token st) {
+            SavedLiveSession sess;
+            sess.id = rev.shortHash;
+            sess.agentName = "Git";
+            sess.label = rev.shortHash + " · " + rev.subject;
+
+            // 1. Collect per-file status tags & numstat for this commit
+            std::unordered_map<std::string, std::string> statusByPath;
+            const std::string nsOut = runCommandCapture(
+                "git -C " + shellQuote(rev.repoRoot.string()) +
+                " show -m --first-parent --no-renames --name-status --format= " + shellQuote(rev.shortHash) + " 2>/dev/null"
+            );
+            std::size_t pos = 0;
+            while (pos < nsOut.size()) {
+                const auto nl = nsOut.find('\n', pos);
+                std::string line = (nl == std::string::npos) ? nsOut.substr(pos) : nsOut.substr(pos, nl - pos);
+                pos = (nl == std::string::npos) ? nsOut.size() : (nl + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                const auto tab = line.find('\t');
+                if (tab == std::string::npos || tab == 0) continue;
+                std::string tag(1, line[0]);
+                std::string rel = line.substr(tab + 1);
+                if (const auto tab2 = rel.find('\t'); tab2 != std::string::npos) {
+                    rel = rel.substr(tab2 + 1); // rename target
+                }
+                statusByPath[rel] = tag;
+            }
+
+            const std::string statOut = runCommandCapture(
+                "git -C " + shellQuote(rev.repoRoot.string()) +
+                " show -m --first-parent --no-renames --numstat --format= " + shellQuote(rev.shortHash) + " 2>/dev/null"
+            );
+            std::error_code ec;
+            pos = 0;
+            while (pos < statOut.size() && !st.stop_requested()) {
+                const auto nl = statOut.find('\n', pos);
+                std::string line = (nl == std::string::npos) ? statOut.substr(pos) : statOut.substr(pos, nl - pos);
+                pos = (nl == std::string::npos) ? statOut.size() : (nl + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                const auto t1 = line.find('\t');
+                const auto t2 = (t1 == std::string::npos) ? std::string::npos : line.find('\t', t1 + 1);
+                if (t1 == std::string::npos || t2 == std::string::npos) continue;
+                const std::string aStr = line.substr(0, t1);
+                const std::string rStr = line.substr(t1 + 1, t2 - t1 - 1);
+                const std::string rel = line.substr(t2 + 1);
+                if (rel.empty()) continue;
+
+                std::size_t addC = 0, remC = 0;
+                if (aStr != "-") { try { addC = std::stoull(aStr); } catch (...) {} }
+                if (rStr != "-") { try { remC = std::stoull(rStr); } catch (...) {} }
+
+                const auto full = rev.repoRoot / rel;
+                const auto relWs = std::filesystem::relative(full, wsRoot, ec);
+                const std::string display = (!ec && !relWs.empty()) ? relWs.generic_string() : rel;
+                const std::string tag = statusByPath.count(rel) ? statusByPath[rel] : "M";
+
+                LiveChangedFile f;
+                f.statusTag = tag;
+                f.displayPath = display;
+                f.repoRoot = rev.repoRoot;
+                f.repoRelPath = rel;
+                f.fullPath = full;
+                f.addedLines = addC;
+                f.removedLines = remC;
+                sess.totalAdded += addC;
+                sess.totalRemoved += remC;
+
+                if (sess.files.size() < 40) {
+                    const std::string wsFlag = ignWs ? " -w" : "";
+                    std::string diffTxt = runCommandCapture(
+                        "git -C " + shellQuote(rev.repoRoot.string()) +
+                        " show -m --first-parent --no-renames" + wsFlag + " --format= " + shellQuote(rev.shortHash) +
+                        " -- " + shellQuote(rel) + " 2>/dev/null"
+                    );
+                    if (aStr == "-" && rStr == "-") {
+                        diffTxt = "Binary file changed in " + rev.shortHash + " — preview skipped.\n";
+                    }
+                    sess.diffsByPath[display] = std::move(diffTxt);
+                }
+                sess.files.push_back(std::move(f));
+            }
+
+            std::lock_guard<std::mutex> lock(mutex_);
+            pendingGitRevisionSession_ = std::move(sess);
+        }
+    );
+}
+
+void LiveChangesView::selectGitRevision(std::optional<std::size_t> idx) {
+    historyMenuOpen_ = false;
+    stopMoviePlayback();
+    if (!idx.has_value() || *idx >= gitRevisions_.size()) {
+        viewingGitRevIdx_.reset();
+        activeGitRevisionSession_.reset();
+        lastRenderedDiffKey_.clear();
+        lastRenderedDiffContent_.clear();
+        if (!changedFiles_.empty()) {
+            selectedFileKey_ = changedFiles_.front().displayPath;
+        } else {
+            selectedFileKey_.clear();
+            emitLivePreview("__empty__", "Live Diff", "Working tree is clean", "", false);
+        }
+        triggerPoll();
+        return;
+    }
+
+    viewingGitRevIdx_ = *idx;
+    activeGitRevisionSession_.reset();
+    filesScrollY_.jumpTo(0.0f);
+    transientNotice_ = "Loading " + gitRevisions_[*idx].shortHash + "...";
+    transientNoticeTime_ = std::chrono::steady_clock::now();
+    loadGitRevisionAsync(gitRevisions_[*idx]);
+}
+
+void LiveChangesView::saveSessionToDisk(const SavedLiveSession& session) const {
+    if (workspaceRoot_.empty() || session.id.empty()) return;
+    if (const char* drv = std::getenv("SDL_VIDEODRIVER"); drv && std::strcmp(drv, "dummy") == 0) {
+        return;
+    }
+    std::error_code ec;
+    const auto histDir = workspaceRoot_ / ".codeblast" / "history";
+    std::filesystem::create_directories(histDir, ec);
+    if (ec) return;
+
+    const auto filePath = histDir / (session.id + ".cbhist");
+    std::ofstream out(filePath, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+
+    auto cleanLine = [](std::string s) {
+        std::replace(s.begin(), s.end(), '\n', ' ');
+        std::replace(s.begin(), s.end(), '\r', ' ');
+        return s;
+    };
+
+    out << "CBHIST 1\n";
+    out << "LABEL " << cleanLine(session.label) << "\n";
+    out << "AGENT " << cleanLine(session.agentName) << "\n";
+    out << "TOTAL " << session.totalAdded << " " << session.totalRemoved << "\n";
+    for (const auto& f : session.files) {
+        const auto dit = session.diffsByPath.find(f.displayPath);
+        const std::string diffTxt = (dit != session.diffsByPath.end()) ? dit->second : std::string {};
+        out << "FILE " << f.statusTag << " " << f.addedLines << " " << f.removedLines << " "
+            << diffTxt.size() << " " << cleanLine(f.displayPath) << "\n";
+        if (!diffTxt.empty()) {
+            out.write(diffTxt.data(), static_cast<std::streamsize>(diffTxt.size()));
+            out << "\n";
+        }
+    }
+}
+
+void LiveChangesView::loadSavedSessionsFromDisk() {
+    savedSessions_.clear();
+    if (workspaceRoot_.empty()) return;
+    if (const char* drv = std::getenv("SDL_VIDEODRIVER"); drv && std::strcmp(drv, "dummy") == 0) {
+        return;
+    }
+    std::error_code ec;
+    const auto histDir = workspaceRoot_ / ".codeblast" / "history";
+    if (!std::filesystem::is_directory(histDir, ec)) return;
+
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(histDir, ec)) {
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".cbhist") {
+            files.push_back(entry.path());
+        }
+    }
+    // Filenames contain zero-padded timestamp -> reverse lexicographical = newest first
+    std::sort(files.begin(), files.end(), std::greater<std::filesystem::path>());
+    if (files.size() > 30) files.resize(30);
+
+    for (const auto& p : files) {
+        std::ifstream in(p, std::ios::binary);
+        if (!in) continue;
+        std::string hdr;
+        if (!std::getline(in, hdr) || hdr.rfind("CBHIST ", 0) != 0) continue;
+
+        SavedLiveSession s;
+        s.id = p.stem().string();
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("LABEL ", 0) == 0) {
+                s.label = line.substr(6);
+            } else if (line.rfind("AGENT ", 0) == 0) {
+                s.agentName = line.substr(6);
+            } else if (line.rfind("TOTAL ", 0) == 0) {
+                std::istringstream iss(line.substr(6));
+                iss >> s.totalAdded >> s.totalRemoved;
+            } else if (line.rfind("FILE ", 0) == 0) {
+                std::istringstream iss(line.substr(5));
+                std::string tag;
+                std::size_t addC = 0, remC = 0, diffBytes = 0;
+                iss >> tag >> addC >> remC >> diffBytes;
+                std::string relPath;
+                std::getline(iss, relPath);
+                if (!relPath.empty() && relPath.front() == ' ') relPath.erase(relPath.begin());
+                if (relPath.empty()) continue;
+
+                std::string diffTxt;
+                if (diffBytes > 0 && diffBytes <= 2 * 1024 * 1024) {
+                    diffTxt.resize(diffBytes);
+                    in.read(diffTxt.data(), static_cast<std::streamsize>(diffBytes));
+                    // Consume trailing newline
+                    if (in.peek() == '\n') in.get();
+                }
+
+                LiveChangedFile f;
+                f.statusTag = std::move(tag);
+                f.displayPath = relPath;
+                f.repoRelPath = relPath;
+                f.fullPath = workspaceRoot_ / relPath;
+                f.addedLines = addC;
+                f.removedLines = remC;
+                s.files.push_back(std::move(f));
+                s.diffsByPath[relPath] = std::move(diffTxt);
+            }
+        }
+        if (!s.files.empty()) {
+            if (s.label.empty()) s.label = s.id;
+            savedSessions_.push_back(std::move(s));
+        }
+    }
+    sessionCounter_ = savedSessions_.size() + 1;
+}
+
+void LiveChangesView::clearSavedHistory() {
+    savedSessions_.clear();
+    historyMenuOpen_ = false;
+    sessionCounter_ = 1;
+    if (viewingArchivedIdx_.has_value()) {
+        selectArchivedSession(std::nullopt);
+    }
+    if (!workspaceRoot_.empty()) {
+        if (const char* drv = std::getenv("SDL_VIDEODRIVER"); !drv || std::strcmp(drv, "dummy") != 0) {
+            std::error_code ec;
+            const auto histDir = workspaceRoot_ / ".codeblast" / "history";
+            if (std::filesystem::is_directory(histDir, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(histDir, ec)) {
+                    if (entry.is_regular_file(ec) && entry.path().extension() == ".cbhist") {
+                        std::filesystem::remove(entry.path(), ec);
+                    }
+                }
+            }
+        }
+    }
+    transientNotice_ = "Cleared history";
+    transientNoticeTime_ = std::chrono::steady_clock::now();
+}
+
+void LiveChangesView::archiveCurrentSessionIfNonEmpty(const std::string& fallbackAgent) {
+    if (mode_ != Mode::Session || changedFiles_.empty()) return;
+
+    SavedLiveSession arch;
+    arch.agentName = currentSessionAgent_.empty() ? fallbackAgent : currentSessionAgent_;
+    const std::time_t nowT = std::time(nullptr);
+    char timeBuf[16] {};
+    char idStamp[32] {};
+    if (const std::tm* lt = std::localtime(&nowT)) {
+        std::strftime(timeBuf, sizeof(timeBuf), "%H:%M", lt);
+        std::strftime(idStamp, sizeof(idStamp), "%Y%m%d_%H%M%S", lt);
+    }
+    const std::size_t num = sessionCounter_++;
+    arch.id = std::string("session_") + (idStamp[0] ? idStamp : "00000000_000000") + "_" + std::to_string(num);
+    arch.label = "#" + std::to_string(num) + " · " + arch.agentName +
+        (timeBuf[0] ? (std::string(" · ") + timeBuf) : std::string {});
+    arch.files = changedFiles_;
+
+    std::unordered_map<std::string, SessionBaselineEntry> baseCopy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        baseCopy = sessionBaseline_;
+    }
+
+    const std::size_t cap = std::min<std::size_t>(arch.files.size(), 40);
+    for (std::size_t i = 0; i < cap; ++i) {
+        const auto& f = arch.files[i];
+        arch.totalAdded += f.addedLines;
+        arch.totalRemoved += f.removedLines;
+        if (f.displayPath == lastRenderedDiffKey_ && !lastRenderedDiffContent_.empty()) {
+            arch.diffsByPath[f.displayPath] = lastRenderedDiffContent_;
+            continue;
+        }
+        const auto bit = baseCopy.find(f.displayPath);
+        const std::string oldTxt = (bit != baseCopy.end() && bit->second.contentLoaded)
+            ? bit->second.content : std::string {};
+        if (f.statusTag == "D") {
+            arch.diffsByPath[f.displayPath] = formatSyntheticDiff(f.displayPath, oldTxt, {}, ignoreWhitespace_);
+        } else {
+            const auto rd = readTextFileGuarded(f.fullPath);
+            if (rd.isBinary) {
+                arch.diffsByPath[f.displayPath] = "Binary file (" + std::to_string(rd.byteSize / 1024) + " KB) — preview skipped.\n";
+            } else if (rd.isOversized) {
+                arch.diffsByPath[f.displayPath] = "Large file (" + std::to_string(rd.byteSize / 1024) + " KB) — preview skipped.\n";
+            } else if (rd.isMinified) {
+                arch.diffsByPath[f.displayPath] = "Minified file (" + std::to_string(rd.byteSize / 1024) + " KB) — preview skipped.\n";
+            } else {
+                arch.diffsByPath[f.displayPath] = formatSyntheticDiff(f.displayPath, oldTxt, rd.text, ignoreWhitespace_, false, rd.hasCrlf);
+            }
+        }
+    }
+
+    saveSessionToDisk(arch);
+    savedSessions_.insert(savedSessions_.begin(), std::move(arch));
+    if (savedSessions_.size() > 30) {
+        savedSessions_.resize(30);
+    }
+    if (viewingArchivedIdx_.has_value()) {
+        *viewingArchivedIdx_ += 1;
+        if (*viewingArchivedIdx_ >= savedSessions_.size()) {
+            viewingArchivedIdx_.reset();
+        }
+    }
+}
+
+void LiveChangesView::emitLivePreview(
+    const std::string& fileKey,
+    const std::string& title,
+    const std::string& subtitle,
+    const std::string& diffContent,
+    bool activateTab
+) {
+    lastRenderedDiffKey_ = fileKey;
+    lastRenderedDiffContent_ = diffContent;
+    if (listOnlyMode_) {
+        if (onLivePreview_) {
+            onLivePreview_(fileKey, title, subtitle, diffContent, activateTab);
+        }
+    } else {
+        diffView_.setDiff(title, subtitle, diffContent);
+    }
+}
+
+void LiveChangesView::selectArchivedSession(std::optional<std::size_t> idx) {
+    historyMenuOpen_ = false;
+    stopMoviePlayback();
+    if (!idx.has_value() || *idx >= savedSessions_.size()) {
+        viewingArchivedIdx_.reset();
+        lastRenderedDiffKey_.clear();
+        lastRenderedDiffContent_.clear();
+        if (!changedFiles_.empty()) {
+            selectedFileKey_ = changedFiles_.front().displayPath;
+        } else {
+            selectedFileKey_.clear();
+            emitLivePreview("__empty__", "Live Diff", "Working tree is clean", "", false);
+        }
+        triggerPoll();
+        return;
+    }
+
+    viewingArchivedIdx_ = *idx;
+    const auto& s = savedSessions_[*idx];
+    filesScrollY_.jumpTo(0.0f);
+    if (!s.files.empty()) {
+        selectedFileKey_ = s.files.front().displayPath;
+        const auto dit = s.diffsByPath.find(selectedFileKey_);
+        const std::string diffTxt = (dit != s.diffsByPath.end()) ? dit->second : std::string {};
+        emitLivePreview(selectedFileKey_, selectedFileKey_, "Archived: " + s.label, diffTxt, true);
+    } else {
+        selectedFileKey_.clear();
+        emitLivePreview("__empty__", s.label, "No recorded files", "", false);
+    }
+}
+
+void LiveChangesView::beginNewAiTurn(const std::string& agentName) {
+    if (mode_ != Mode::Session) return;
+    const bool hadChanges = !changedFiles_.empty();
+    if (hadChanges) {
+        archiveCurrentSessionIfNonEmpty(agentName);
+    }
+    currentSessionAgent_ = agentName.empty() ? "AI" : agentName;
+    if (hadChanges) {
+        if (!viewingArchivedIdx_.has_value()) {
+            stopMoviePlayback();
+            lastRenderedDiffKey_.clear();
+            lastRenderedDiffContent_.clear();
+            selectedFileKey_.clear();
+            diffView_.setDiff("Live Diff", "Watching " + currentSessionAgent_ + "...", "");
+        }
+        changedFiles_.clear();
+        deferredSortedFiles_.clear();
+        hasDeferredOrder_ = false;
+        seenChangeMtimes_.clear();
+        obsSeqByPath_.clear();
+        reviewedFiles_.clear();
+        followPaused_ = false;
+        pausedUpdateCount_ = 0;
+        initialLivePollDone_ = false;
+        transientNotice_ = "Archived previous · Watching " + currentSessionAgent_;
+        transientNoticeTime_ = std::chrono::steady_clock::now();
+        captureSessionBaselineAsync();
+    }
+}
+
+void LiveChangesView::onAiTurnFinished(const std::string& agentName) {
+    (void)agentName;
     triggerPoll();
 }
 
@@ -668,30 +1143,59 @@ void LiveChangesView::triggerPoll() {
 
 void LiveChangesView::applyPendingSnapshot() {
     std::optional<PendingSnapshot> snap;
+    std::optional<std::vector<GitRevisionEntry>> gitRevs;
+    std::optional<SavedLiveSession> gitRevSess;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (pending_.has_value()) {
             snap = std::move(pending_);
             pending_.reset();
         }
+        if (pendingGitRevisions_.has_value()) {
+            gitRevs = std::move(pendingGitRevisions_);
+            pendingGitRevisions_.reset();
+        }
+        if (pendingGitRevisionSession_.has_value()) {
+            gitRevSess = std::move(pendingGitRevisionSession_);
+            pendingGitRevisionSession_.reset();
+        }
+    }
+    if (gitRevs.has_value()) {
+        gitRevisions_ = std::move(*gitRevs);
+    }
+    if (gitRevSess.has_value() && mode_ == Mode::Git && viewingGitRevIdx_.has_value()) {
+        activeGitRevisionSession_ = std::move(*gitRevSess);
+        transientNotice_.clear();
+        if (!activeGitRevisionSession_->files.empty()) {
+            selectedFileKey_ = activeGitRevisionSession_->files.front().displayPath;
+            const auto dit = activeGitRevisionSession_->diffsByPath.find(selectedFileKey_);
+            const std::string diffTxt = (dit != activeGitRevisionSession_->diffsByPath.end()) ? dit->second : std::string {};
+            emitLivePreview(selectedFileKey_, selectedFileKey_, "Revision " + activeGitRevisionSession_->label, diffTxt, true);
+        } else {
+            selectedFileKey_.clear();
+            emitLivePreview("__empty__", activeGitRevisionSession_->label, "No file changes in revision", "", false);
+        }
     }
     if (!snap.has_value()) return;
 
+    const bool viewingSnapshot = viewingArchivedIdx_.has_value() || viewingGitRevIdx_.has_value();
     auto incomingFiles = std::move(snap->files);
     if (incomingFiles.empty()) {
         changedFiles_.clear();
         deferredSortedFiles_.clear();
         hasDeferredOrder_ = false;
-        selectedFileKey_.clear();
-        stopMoviePlayback();
         seenChangeMtimes_.clear();
         obsSeqByPath_.clear();
         reviewedFiles_.clear();
         initialLivePollDone_ = true;
-        if (lastRenderedDiffKey_ != "__empty__") {
-            lastRenderedDiffKey_ = "__empty__";
-            lastRenderedDiffContent_.clear();
-            diffView_.setDiff("Live Diff", "Working tree is clean", "");
+        if (!viewingSnapshot) {
+            selectedFileKey_.clear();
+            stopMoviePlayback();
+            if (lastRenderedDiffKey_ != "__empty__") {
+                lastRenderedDiffKey_ = "__empty__";
+                lastRenderedDiffContent_.clear();
+                diffView_.setDiff("Live Diff", "Working tree is clean", "");
+            }
         }
         return;
     }
@@ -751,7 +1255,7 @@ void LiveChangesView::applyPendingSnapshot() {
         hasDeferredOrder_ = false;
     }
 
-    if (!freshChanges.empty()) {
+    if (!viewingSnapshot && !freshChanges.empty()) {
         if (followPaused_ || !autoSelectLatest_) {
             pausedUpdateCount_ += freshChanges.size();
         } else if (!movieIsReplay_) {
@@ -778,13 +1282,11 @@ void LiveChangesView::applyPendingSnapshot() {
         }
     }
 
-    if (!moviePlaying_ || snap->diffFileKey == selectedFileKey_) {
+    if (!viewingArchivedIdx_.has_value() && !viewingGitRevIdx_.has_value() && (!moviePlaying_ || snap->diffFileKey == selectedFileKey_)) {
         const bool fileChanged = (snap->diffFileKey != lastRenderedDiffKey_);
         selectedFileKey_ = snap->diffFileKey;
         if (fileChanged || snap->diffContent != lastRenderedDiffContent_) {
-            lastRenderedDiffKey_ = snap->diffFileKey;
-            lastRenderedDiffContent_ = snap->diffContent;
-            diffView_.setDiff(snap->diffTitle, snap->diffSubtitle, snap->diffContent);
+            emitLivePreview(snap->diffFileKey, snap->diffTitle, snap->diffSubtitle, snap->diffContent, moviePlaying_);
             if (moviePlaying_ && fileChanged) {
                 movieSlideStart_ = std::chrono::steady_clock::now();
                 movieProgress_ = 0.0f;
@@ -796,10 +1298,27 @@ void LiveChangesView::applyPendingSnapshot() {
 void LiveChangesView::openDiffForFile(const LiveChangedFile& f) {
     if (!onOpenDiff_) return;
     std::string diffTxt;
-    if (f.displayPath == lastRenderedDiffKey_ && !lastRenderedDiffContent_.empty()) {
+    std::string subtitle;
+    if (mode_ == Mode::Git && viewingGitRevIdx_.has_value() && activeGitRevisionSession_.has_value()) {
+        const auto& s = *activeGitRevisionSession_;
+        if (const auto dit = s.diffsByPath.find(f.displayPath); dit != s.diffsByPath.end()) {
+            diffTxt = dit->second;
+        }
+        subtitle = "Revision " + s.label;
+    } else if (mode_ == Mode::Session && viewingArchivedIdx_.has_value() && *viewingArchivedIdx_ < savedSessions_.size()) {
+        const auto& s = savedSessions_[*viewingArchivedIdx_];
+        if (const auto dit = s.diffsByPath.find(f.displayPath); dit != s.diffsByPath.end()) {
+            diffTxt = dit->second;
+        }
+        subtitle = "Archived: " + s.label;
+    } else if (f.displayPath == lastRenderedDiffKey_ && !lastRenderedDiffContent_.empty()) {
         diffTxt = lastRenderedDiffContent_;
+        subtitle = (mode_ == Mode::Git)
+            ? ("Git diff HEAD (" + f.statusTag + ")")
+            : ("Session live diff (" + f.statusTag + ")");
     } else if (mode_ == Mode::Git) {
         diffTxt = buildGitFileDiff(f, ignoreWhitespace_);
+        subtitle = "Git diff HEAD (" + f.statusTag + ")";
     } else {
         std::string oldTxt;
         {
@@ -811,10 +1330,8 @@ void LiveChangesView::openDiffForFile(const LiveChangedFile& f) {
         }
         const auto rd = (f.statusTag == "D") ? ReadFileResult {} : readTextFileGuarded(f.fullPath);
         diffTxt = formatSyntheticDiff(f.displayPath, oldTxt, rd.text, ignoreWhitespace_);
+        subtitle = "Session live diff (" + f.statusTag + ")";
     }
-    const std::string subtitle = (mode_ == Mode::Git)
-        ? ("Git diff HEAD (" + f.statusTag + ")")
-        : ("Session live diff (" + f.statusTag + ")");
     onOpenDiff_(f.displayPath, f.displayPath, subtitle, diffTxt);
 }
 
@@ -892,11 +1409,11 @@ float LiveChangesView::currentMovieSlideDurationSec() const noexcept {
         case 1:
         case 2:
         case 3:
-            return diffView_.estimateMovieDuration(activeLinesPerSec(), movieMinFileSec_);
+            return activeDiffView().estimateMovieDuration(activeLinesPerSec(), movieMinFileSec_);
         case 4: return std::max(movieMinFileSec_, 3.0f);
         case 5: return std::max(movieMinFileSec_, 5.0f);
         case 6: return 0.0f; // Manual
-        default: return diffView_.estimateMovieDuration(movieLinesPerSec_, movieMinFileSec_);
+        default: return activeDiffView().estimateMovieDuration(movieLinesPerSec_, movieMinFileSec_);
     }
 }
 
@@ -922,15 +1439,16 @@ void LiveChangesView::stopMoviePlayback() {
     moviePlaylist_.clear();
     moviePlaylistIdx_ = 0;
     movieProgress_ = 0.0f;
-    diffView_.setMovieAnimation(false, 0.0f, activeLinesPerSec());
+    activeDiffView().setMovieAnimation(false, 0.0f, activeLinesPerSec());
 }
 
 void LiveChangesView::startSessionReplay() {
-    if (changedFiles_.empty()) return;
+    const auto& files = displayedFiles();
+    if (files.empty()) return;
     followPaused_ = false;
     pausedUpdateCount_ = 0;
     moviePlaylist_.clear();
-    for (auto it = changedFiles_.rbegin(); it != changedFiles_.rend(); ++it) {
+    for (auto it = files.rbegin(); it != files.rend(); ++it) {
         moviePlaylist_.push_back(it->displayPath);
     }
     moviePlaying_ = true;
@@ -945,9 +1463,10 @@ void LiveChangesView::showMoviePlaylistIndex(std::size_t idx) {
     }
     moviePlaylistIdx_ = idx;
     const std::string& key = moviePlaylist_[idx];
+    const auto& files = displayedFiles();
     std::optional<std::size_t> foundIdx;
-    for (std::size_t i = 0; i < changedFiles_.size(); ++i) {
-        if (changedFiles_[i].displayPath == key) {
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        if (files[i].displayPath == key) {
             foundIdx = i;
             break;
         }
@@ -966,7 +1485,7 @@ void LiveChangesView::showMoviePlaylistIndex(std::size_t idx) {
     movieProgress_ = 0.0f;
 
     const float rowH = 26.0f;
-    const float maxListScroll = std::max(0.0f, static_cast<float>(changedFiles_.size()) * rowH - listRect_.h + 8.0f);
+    const float maxListScroll = std::max(0.0f, static_cast<float>(files.size()) * rowH - listRect_.h + 8.0f);
     const float rowTop = static_cast<float>(*foundIdx) * rowH;
     const float rowBot = rowTop + rowH + 8.0f;
     const float curScroll = filesScrollY_.offset();
@@ -975,7 +1494,19 @@ void LiveChangesView::showMoviePlaylistIndex(std::size_t idx) {
         else if (rowBot > curScroll + listRect_.h) filesScrollY_.jumpTo(rowBot - listRect_.h, maxListScroll);
     }
 
-    triggerPoll();
+    if (mode_ == Mode::Git && viewingGitRevIdx_.has_value() && activeGitRevisionSession_.has_value()) {
+        const auto& s = *activeGitRevisionSession_;
+        const auto dit = s.diffsByPath.find(key);
+        const std::string diffTxt = (dit != s.diffsByPath.end()) ? dit->second : std::string {};
+        emitLivePreview(key, key, "Revision " + s.label, diffTxt, true);
+    } else if (mode_ == Mode::Session && viewingArchivedIdx_.has_value() && *viewingArchivedIdx_ < savedSessions_.size()) {
+        const auto& s = savedSessions_[*viewingArchivedIdx_];
+        const auto dit = s.diffsByPath.find(key);
+        const std::string diffTxt = (dit != s.diffsByPath.end()) ? dit->second : std::string {};
+        emitLivePreview(key, key, "Archived: " + s.label, diffTxt, true);
+    } else {
+        triggerPoll();
+    }
 }
 
 void LiveChangesView::advanceMovieSlide() {
@@ -1028,7 +1559,7 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
     if (moviePlaying_) {
         const float elapsed = std::chrono::duration<float>(now - movieSlideStart_).count();
         const float lps = activeLinesPerSec();
-        diffView_.setMovieAnimation(movieAnimateEdits_, elapsed, lps);
+        activeDiffView().setMovieAnimation(movieAnimateEdits_, elapsed, lps);
         if (isManualMoviePacing()) {
             movieProgress_ = 0.0f;
         } else {
@@ -1039,16 +1570,16 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
             }
         }
     } else {
-        diffView_.setMovieAnimation(false, 0.0f, activeLinesPerSec());
+        activeDiffView().setMovieAnimation(false, 0.0f, activeLinesPerSec());
     }
 
-    const float hdrH = 26.0f;
-    const float movieBarH = 24.0f;
-    const float topChromeH = hdrH + movieBarH;
+    const bool compactTwoRow = listOnlyMode_ || (area.w < 460.0f);
+    const float topChromeH = compactTwoRow ? 50.0f : 28.0f;
+    const bool renderEmbeddedDiff = !listOnlyMode_ && showDiff_;
     auto recomputeLayout = [&]() {
         const float bodyY = area.y + topChromeH;
         const float bodyH = std::max(60.0f, area.h - topChromeH);
-        if (!showDiff_) {
+        if (!renderEmbeddedDiff) {
             listRect_ = { area.x, bodyY, area.w, bodyH };
             splitRect_ = {};
             diffRect_ = {};
@@ -1075,8 +1606,55 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
     recomputeLayout();
 
     const float rowH = 26.0f;
-    const float maxListScroll = std::max(0.0f, static_cast<float>(changedFiles_.size()) * rowH - listRect_.h + 8.0f);
+    const float maxListScroll = std::max(0.0f, static_cast<float>(displayedFiles().size()) * rowH - listRect_.h + 8.0f);
     filesScrollY_.step(maxListScroll);
+
+    auto previewSelectedDisplayedFile = [&](bool activateTab) {
+        const auto& files = displayedFiles();
+        const LiveChangedFile* chosen = nullptr;
+        for (const auto& f : files) {
+            if (f.displayPath == selectedFileKey_) { chosen = &f; break; }
+        }
+        if (!chosen) return;
+        if (mode_ == Mode::Git && viewingGitRevIdx_.has_value() && activeGitRevisionSession_.has_value()) {
+            const auto& s = *activeGitRevisionSession_;
+            const auto dit = s.diffsByPath.find(selectedFileKey_);
+            const std::string diffTxt = (dit != s.diffsByPath.end()) ? dit->second : std::string {};
+            emitLivePreview(selectedFileKey_, selectedFileKey_, "Revision " + s.label, diffTxt, activateTab);
+        } else if (mode_ == Mode::Session && viewingArchivedIdx_.has_value() && *viewingArchivedIdx_ < savedSessions_.size()) {
+            const auto& s = savedSessions_[*viewingArchivedIdx_];
+            const auto dit = s.diffsByPath.find(selectedFileKey_);
+            const std::string diffTxt = (dit != s.diffsByPath.end()) ? dit->second : std::string {};
+            emitLivePreview(selectedFileKey_, selectedFileKey_, "Archived: " + s.label, diffTxt, activateTab);
+        } else if (listOnlyMode_) {
+            std::string diffTxt;
+            if (chosen->displayPath == lastRenderedDiffKey_ && !lastRenderedDiffContent_.empty()) {
+                diffTxt = lastRenderedDiffContent_;
+            } else if (mode_ == Mode::Git) {
+                diffTxt = buildGitFileDiff(*chosen, ignoreWhitespace_);
+            } else {
+                std::string oldTxt;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const auto bit = sessionBaseline_.find(chosen->displayPath);
+                    if (bit != sessionBaseline_.end() && bit->second.contentLoaded) {
+                        oldTxt = bit->second.content;
+                    }
+                }
+                const auto rd = (chosen->statusTag == "D") ? ReadFileResult {} : readTextFileGuarded(chosen->fullPath);
+                diffTxt = rd.isBinary ? ("Binary file (" + std::to_string(rd.byteSize / 1024) + " KB) — preview skipped.\n")
+                    : rd.isOversized ? ("Large file (" + std::to_string(rd.byteSize / 1024) + " KB) — preview skipped.\n")
+                    : rd.isMinified ? ("Minified file (" + std::to_string(rd.byteSize / 1024) + " KB) — preview skipped.\n")
+                    : formatSyntheticDiff(chosen->displayPath, oldTxt, rd.text, ignoreWhitespace_, false, rd.hasCrlf);
+            }
+            const std::string sub = (mode_ == Mode::Git)
+                ? ("Baseline: Git HEAD (" + chosen->statusTag + ")")
+                : ("Baseline: Session (" + chosen->statusTag + ")");
+            emitLivePreview(chosen->displayPath, chosen->displayPath, sub, diffTxt, activateTab);
+        } else {
+            triggerPoll();
+        }
+    };
 
     bool consumed = false;
     hoveredFileIdx_.reset();
@@ -1129,7 +1707,7 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
             const float relY = (ptr->y - listRect_.y - 4.0f) + filesScrollY_.offset();
             if (relY >= 0.0f) {
                 const auto idx = static_cast<std::size_t>(std::floor(relY / rowH));
-                if (idx < changedFiles_.size()) hoveredFileIdx_ = idx;
+                if (idx < displayedFiles().size()) hoveredFileIdx_ = idx;
             }
         }
 
@@ -1141,6 +1719,47 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
         }
         if (!ptr->leftClick) continue;
         tooltip_.dismiss();
+
+        // History / Revisions picker dropdown captures clicks while open
+        if (historyMenuOpen_) {
+            if (historyBtnRect_.contains(ptr->x, ptr->y)) {
+                historyMenuOpen_ = false;
+                consumed = true;
+                continue;
+            }
+            if (mode_ == Mode::Session && historyClearRowRect_.w > 0.0f && historyClearRowRect_.contains(ptr->x, ptr->y)) {
+                clearSavedHistory();
+                consumed = true;
+                continue;
+            }
+            bool picked = false;
+            for (std::size_t r = 0; r < historyRowRects_.size(); ++r) {
+                if (historyRowRects_[r].contains(ptr->x, ptr->y)) {
+                    if (mode_ == Mode::Git) {
+                        if (r == 0) selectGitRevision(std::nullopt);
+                        else selectGitRevision(r - 1);
+                    } else {
+                        if (r == 0) selectArchivedSession(std::nullopt);
+                        else selectArchivedSession(r - 1);
+                    }
+                    picked = true;
+                    break;
+                }
+            }
+            historyMenuOpen_ = false;
+            if (picked || historyMenuRect_.contains(ptr->x, ptr->y)) {
+                consumed = true;
+                continue;
+            }
+        }
+        if (historyBtnRect_.w > 0.0f && historyBtnRect_.contains(ptr->x, ptr->y)) {
+            historyMenuOpen_ = !historyMenuOpen_;
+            if (historyMenuOpen_ && mode_ == Mode::Git) {
+                refreshGitRevisionsAsync();
+            }
+            consumed = true;
+            continue;
+        }
 
         if (resumeFollowBtnRect_.contains(ptr->x, ptr->y)) {
             followPaused_ = false;
@@ -1167,34 +1786,36 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
             consumed = true;
             continue;
         }
-        if (nextBtnRect_.contains(ptr->x, ptr->y) && !changedFiles_.empty()) {
+        if (nextBtnRect_.contains(ptr->x, ptr->y) && !displayedFiles().empty()) {
             if (moviePlaying_) {
                 advanceMovieSlide();
             } else {
+                const auto& files = displayedFiles();
                 std::size_t idx = 0;
-                for (std::size_t i = 0; i < changedFiles_.size(); ++i) {
-                    if (changedFiles_[i].displayPath == selectedFileKey_) { idx = i; break; }
+                for (std::size_t i = 0; i < files.size(); ++i) {
+                    if (files[i].displayPath == selectedFileKey_) { idx = i; break; }
                 }
                 const std::size_t next = (idx > 0) ? (idx - 1) : 0;
                 if (next > 0) autoSelectLatest_ = false;
-                selectedFileKey_ = changedFiles_[next].displayPath;
-                triggerPoll();
+                selectedFileKey_ = files[next].displayPath;
+                previewSelectedDisplayedFile(true);
             }
             consumed = true;
             continue;
         }
-        if (prevBtnRect_.contains(ptr->x, ptr->y) && !changedFiles_.empty()) {
+        if (prevBtnRect_.contains(ptr->x, ptr->y) && !displayedFiles().empty()) {
             if (moviePlaying_) {
                 stepPrevMovieSlide();
             } else {
+                const auto& files = displayedFiles();
                 std::size_t idx = 0;
-                for (std::size_t i = 0; i < changedFiles_.size(); ++i) {
-                    if (changedFiles_[i].displayPath == selectedFileKey_) { idx = i; break; }
+                for (std::size_t i = 0; i < files.size(); ++i) {
+                    if (files[i].displayPath == selectedFileKey_) { idx = i; break; }
                 }
-                const std::size_t prev = std::min(changedFiles_.size() - 1, idx + 1);
+                const std::size_t prev = std::min(files.size() - 1, idx + 1);
                 if (prev > 0) autoSelectLatest_ = false;
-                selectedFileKey_ = changedFiles_[prev].displayPath;
-                triggerPoll();
+                selectedFileKey_ = files[prev].displayPath;
+                previewSelectedDisplayedFile(true);
             }
             consumed = true;
             continue;
@@ -1247,6 +1868,10 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
         }
         if (modeBtnRect_.contains(ptr->x, ptr->y)) {
             mode_ = (mode_ == Mode::Session) ? Mode::Git : Mode::Session;
+            historyMenuOpen_ = false;
+            viewingArchivedIdx_.reset();
+            viewingGitRevIdx_.reset();
+            activeGitRevisionSession_.reset();
             stopMoviePlayback();
             seenChangeMtimes_.clear();
             obsSeqByPath_.clear();
@@ -1256,11 +1881,16 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
             initialLivePollDone_ = false;
             lastRenderedDiffKey_.clear();
             lastRenderedDiffContent_.clear();
+            if (mode_ == Mode::Git) {
+                refreshGitRevisionsAsync();
+            }
             triggerPoll();
             consumed = true;
             continue;
         }
         if (resetBtnRect_.contains(ptr->x, ptr->y) && mode_ == Mode::Session) {
+            archiveCurrentSessionIfNonEmpty("Manual");
+            viewingArchivedIdx_.reset();
             stopMoviePlayback();
             seenChangeMtimes_.clear();
             obsSeqByPath_.clear();
@@ -1280,7 +1910,7 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
             continue;
         }
         if (openFileBtnRect_.contains(ptr->x, ptr->y) && onOpenFile_) {
-            for (const auto& f : changedFiles_) {
+            for (const auto& f : displayedFiles()) {
                 if (f.displayPath == selectedFileKey_) {
                     onOpenFile_(f.fullPath);
                     consumed = true;
@@ -1290,7 +1920,9 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
             continue;
         }
         if (nowHoverList && hoveredFileIdx_.has_value()) {
-            const auto& f = changedFiles_[*hoveredFileIdx_];
+            const auto& activeFiles = displayedFiles();
+            if (*hoveredFileIdx_ >= activeFiles.size()) continue;
+            const auto& f = activeFiles[*hoveredFileIdx_];
             // Clicking the left 22px gutter toggles Reviewed ✓ mark
             if (ptr->x <= listRect_.x + 22.0f) {
                 if (reviewedFiles_.count(f.displayPath)) reviewedFiles_.erase(f.displayPath);
@@ -1313,9 +1945,47 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
             if (*hoveredFileIdx_ > 0) {
                 followPaused_ = true;
             }
-            if (selectedFileKey_ != f.displayPath) {
+            if (selectedFileKey_ != f.displayPath || listOnlyMode_) {
                 selectedFileKey_ = f.displayPath;
-                triggerPoll();
+                if (mode_ == Mode::Git && viewingGitRevIdx_.has_value() && activeGitRevisionSession_.has_value()) {
+                    const auto& s = *activeGitRevisionSession_;
+                    const auto dit = s.diffsByPath.find(selectedFileKey_);
+                    const std::string diffTxt = (dit != s.diffsByPath.end()) ? dit->second : std::string {};
+                    emitLivePreview(selectedFileKey_, selectedFileKey_, "Revision " + s.label, diffTxt, true);
+                } else if (mode_ == Mode::Session && viewingArchivedIdx_.has_value() && *viewingArchivedIdx_ < savedSessions_.size()) {
+                    const auto& s = savedSessions_[*viewingArchivedIdx_];
+                    const auto dit = s.diffsByPath.find(selectedFileKey_);
+                    const std::string diffTxt = (dit != s.diffsByPath.end()) ? dit->second : std::string {};
+                    emitLivePreview(selectedFileKey_, selectedFileKey_, "Archived: " + s.label, diffTxt, true);
+                } else if (listOnlyMode_) {
+                    // Immediately update/activate the single reusable Live Diff tab on click
+                    std::string diffTxt;
+                    if (f.displayPath == lastRenderedDiffKey_ && !lastRenderedDiffContent_.empty()) {
+                        diffTxt = lastRenderedDiffContent_;
+                    } else if (mode_ == Mode::Git) {
+                        diffTxt = buildGitFileDiff(f, ignoreWhitespace_);
+                    } else {
+                        std::string oldTxt;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            const auto bit = sessionBaseline_.find(f.displayPath);
+                            if (bit != sessionBaseline_.end() && bit->second.contentLoaded) {
+                                oldTxt = bit->second.content;
+                            }
+                        }
+                        const auto rd = (f.statusTag == "D") ? ReadFileResult {} : readTextFileGuarded(f.fullPath);
+                        diffTxt = rd.isBinary ? ("Binary file (" + std::to_string(rd.byteSize / 1024) + " KB) — preview skipped.\n")
+                            : rd.isOversized ? ("Large file (" + std::to_string(rd.byteSize / 1024) + " KB) — preview skipped.\n")
+                            : rd.isMinified ? ("Minified file (" + std::to_string(rd.byteSize / 1024) + " KB) — preview skipped.\n")
+                            : formatSyntheticDiff(f.displayPath, oldTxt, rd.text, ignoreWhitespace_, false, rd.hasCrlf);
+                    }
+                    const std::string sub = (mode_ == Mode::Git)
+                        ? ("Baseline: Git HEAD (" + f.statusTag + ")")
+                        : ("Baseline: Session (" + f.statusTag + ")");
+                    emitLivePreview(f.displayPath, f.displayPath, sub, diffTxt, true);
+                } else {
+                    triggerPoll();
+                }
             }
             consumed = true;
             continue;
@@ -1324,10 +1994,11 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
     (void)sawPointer;
 
     // Keyboard triage navigation when focused
-    if (hasFocus && !changedFiles_.empty()) {
+    const auto& kbFiles = displayedFiles();
+    if (hasFocus && !kbFiles.empty()) {
         std::optional<std::size_t> curOpt;
-        for (std::size_t i = 0; i < changedFiles_.size(); ++i) {
-            if (changedFiles_[i].displayPath == selectedFileKey_) {
+        for (std::size_t i = 0; i < kbFiles.size(); ++i) {
+            if (kbFiles[i].displayPath == selectedFileKey_) {
                 curOpt = i;
                 break;
             }
@@ -1336,18 +2007,18 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
             1, static_cast<std::size_t>(std::max(1.0f, std::floor(listRect_.h / rowH))) - 1
         );
         auto selectIdx = [&](std::size_t idx) {
-            idx = std::min(idx, changedFiles_.size() - 1);
+            idx = std::min(idx, kbFiles.size() - 1);
             stopMoviePlayback();
             if (idx > 0) followPaused_ = true;
-            const auto& f = changedFiles_[idx];
+            const auto& f = kbFiles[idx];
             const float rowTop = static_cast<float>(idx) * rowH;
             const float rowBot = rowTop + rowH + 8.0f;
             const float curScroll = filesScrollY_.offset();
             if (rowTop < curScroll) filesScrollY_.jumpTo(rowTop, maxListScroll);
             else if (rowBot > curScroll + listRect_.h) filesScrollY_.jumpTo(rowBot - listRect_.h, maxListScroll);
-            if (selectedFileKey_ != f.displayPath) {
+            if (selectedFileKey_ != f.displayPath || listOnlyMode_) {
                 selectedFileKey_ = f.displayPath;
-                triggerPoll();
+                previewSelectedDisplayedFile(true);
             }
         };
 
@@ -1356,13 +2027,13 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
             if (!k || !k->pressed) continue;
             const std::size_t curIdx = curOpt.value_or(0);
             if (k->key == kit2d::Key::Down || k->key == kit2d::Key::J) {
-                selectIdx(curOpt.has_value() ? std::min(changedFiles_.size() - 1, curIdx + 1) : 0);
+                selectIdx(curOpt.has_value() ? std::min(kbFiles.size() - 1, curIdx + 1) : 0);
                 consumed = true;
             } else if (k->key == kit2d::Key::Up || k->key == kit2d::Key::K) {
                 selectIdx(curOpt.has_value() ? (curIdx > 0 ? curIdx - 1 : 0) : 0);
                 consumed = true;
             } else if (k->key == kit2d::Key::PageDown) {
-                selectIdx(std::min(changedFiles_.size() - 1, curIdx + pageRows));
+                selectIdx(std::min(kbFiles.size() - 1, curIdx + pageRows));
                 consumed = true;
             } else if (k->key == kit2d::Key::PageUp) {
                 selectIdx((curIdx > pageRows) ? (curIdx - pageRows) : 0);
@@ -1371,15 +2042,15 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
                 selectIdx(0);
                 consumed = true;
             } else if (k->key == kit2d::Key::End) {
-                selectIdx(changedFiles_.size() - 1);
+                selectIdx(kbFiles.size() - 1);
                 consumed = true;
             } else if (k->key == kit2d::Key::N) {
                 stopMoviePlayback();
-                diffView_.jumpToNextHunk();
+                activeDiffView().jumpToNextHunk();
                 consumed = true;
             } else if (k->key == kit2d::Key::P) {
                 stopMoviePlayback();
-                diffView_.jumpToPrevHunk();
+                activeDiffView().jumpToPrevHunk();
                 consumed = true;
             } else if (k->key == kit2d::Key::S) {
                 if (moviePlaying_) {
@@ -1387,7 +2058,7 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
                     consumed = true;
                 }
             } else if (k->key == kit2d::Key::R) {
-                const auto& key = changedFiles_[curIdx].displayPath;
+                const auto& key = kbFiles[curIdx].displayPath;
                 if (reviewedFiles_.count(key)) reviewedFiles_.erase(key);
                 else reviewedFiles_.insert(key);
                 consumed = true;
@@ -1416,16 +2087,21 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
                     consumed = true;
                 }
             } else if (k->key == kit2d::Key::Enter || k->key == kit2d::Key::KeypadEnter) {
-                openDiffForFile(changedFiles_[curIdx]);
+                openDiffForFile(kbFiles[curIdx]);
                 consumed = true;
             }
         }
     }
 
-    if (showDiff_ && diffRect_.h > 20.0f && diffRect_.w > 20.0f && !draggingSplit_) {
+    if (renderEmbeddedDiff && diffRect_.h > 20.0f && diffRect_.w > 20.0f && !draggingSplit_) {
         diffView_.handleFrame(diffRect_, frame);
         // Never fight manual scrolling: pause auto-follow when user scrolls the diff!
         if (diffView_.consumeUserScrolled()) {
+            if (moviePlaying_) stopMoviePlayback();
+            followPaused_ = true;
+        }
+    } else if (listOnlyMode_ && externalDiffView_) {
+        if (externalDiffView_->consumeUserScrolled()) {
             if (moviePlaying_) stopMoviePlayback();
             followPaused_ = true;
         }
@@ -1456,6 +2132,9 @@ bool LiveChangesView::handleFrame(kitui::RectF area, const kit2d::EventFrame& fr
         if (!tip(modeBtnRect_, "lc/mode",
                  mode_ == Mode::Session ? "Baseline: Session" : "Baseline: Git HEAD",
                  "Click to switch between Session snapshot and Git HEAD diff baseline."))
+        if (!tip(historyBtnRect_, "lc/history",
+                 "Session History (" + std::to_string(savedSessions_.size()) + ")",
+                 "Rewatch archived AI turns saved in .codeblast/history, or clear saved history."))
         if (!tip(replayBtnRect_, "lc/replay", moviePlaying_ ? "Stop Playback" : "Replay Session Movie",
                  moviePlaying_ ? "Stop live movie / session replay." : "Replay all changed files chronologically like a movie."))
         if (!tip(skipBtnRect_, "lc/skip", "Skip Animation", "Immediately reveal the full diff without waiting.", "Shortcut: S"))
@@ -1480,20 +2159,29 @@ void LiveChangesView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitu
     const float uiPx = tr.smallFontPx();
     const float uiLH = tr.lineHeight(uiPx);
 
-    // Row 1: Header Bar
-    const float hdrH = 26.0f;
-    const kitui::RectF hdrRect { area.x, area.y, area.w, hdrH };
-    setColor(g, theme.surface);
+    // Compact toolbar sharing the exact code-view background (theme.background).
+    // Uses 2 neat rows when docked in the narrow Left panel (listOnlyMode_ / < 460px), or 1 row when wide.
+    const bool compactTwoRow = listOnlyMode_ || (area.w < 460.0f);
+    const float row1H = 26.0f;
+    const float row2H = compactTwoRow ? 24.0f : 0.0f;
+    const float topChromeH = compactTwoRow ? (row1H + row2H) : 28.0f;
+    const kitui::RectF hdrRect { area.x, area.y, area.w, topChromeH };
+    setColor(g, theme.background);
     g.fillRect(kitui::draw::toIntRect(hdrRect));
     setColor(g, theme.border);
     g.fillRect(kitui::draw::toIntRect({ hdrRect.x, hdrRect.bottom() - 1.0f, hdrRect.w, 1.0f }));
+    if (compactTwoRow) {
+        setColor(g, { theme.border.r, theme.border.g, theme.border.b, 110 });
+        g.fillRect(kitui::draw::toIntRect({ hdrRect.x, hdrRect.y + row1H - 1.0f, hdrRect.w, 1.0f }));
+    }
 
+    // Flat ghost icon buttons: clean at rest, subtle pill fill only when active or hovered
     auto drawIconBtn = [&](kitui::RectF r, kitui::IconId icon, bool highlighted, kit2d::Color iconCol, bool enabled = true) {
         const bool hovered = enabled && r.contains(lastMouseX_, lastMouseY_);
-        setColor(g, highlighted ? theme.surfaceSelected : (hovered ? theme.surfaceElevated : theme.badgeBg));
-        g.fillRect(kitui::draw::toIntRect(r));
-        setColor(g, (highlighted || hovered) ? theme.focusRing : theme.border);
-        g.drawRect(kitui::draw::toIntRect(r));
+        if (highlighted || hovered) {
+            setColor(g, highlighted ? theme.surfaceSelected : theme.surfaceElevated);
+            g.fillRect(kitui::draw::toIntRect(r));
+        }
         const float icoSz = 14.0f;
         const kit2d::Color col = enabled ? iconCol : theme.textDisabled;
         kitui::IconAtlas::instance().draw(
@@ -1506,34 +2194,39 @@ void LiveChangesView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitu
 
     auto drawIconChip = [&](kitui::RectF r, kitui::IconId icon, const std::string& label, bool highlighted, kit2d::Color iconCol, kit2d::Color textCol, bool enabled = true) {
         const bool hovered = enabled && r.contains(lastMouseX_, lastMouseY_);
-        setColor(g, highlighted ? theme.surfaceSelected : (hovered ? theme.surfaceElevated : theme.badgeBg));
-        g.fillRect(kitui::draw::toIntRect(r));
-        setColor(g, (highlighted || hovered) ? theme.focusRing : theme.border);
-        g.drawRect(kitui::draw::toIntRect(r));
+        if (highlighted || hovered) {
+            setColor(g, highlighted ? theme.surfaceSelected : theme.surfaceElevated);
+            g.fillRect(kitui::draw::toIntRect(r));
+        }
         const float icoSz = 13.0f;
         kitui::IconAtlas::instance().draw(
             g, icon,
-            r.x + 5.0f,
+            r.x + 4.0f,
             r.y + (r.h - icoSz) * 0.5f,
             icoSz, enabled ? iconCol : theme.textDisabled
         );
         tr.drawTextFitted(
             g, label,
-            r.x + 5.0f + icoSz + 4.0f,
+            r.x + 4.0f + icoSz + 4.0f,
             r.y + (r.h - uiLH) * 0.5f,
-            std::max(0.0f, r.w - (5.0f + icoSz + 8.0f)),
+            std::max(0.0f, r.w - (4.0f + icoSz + 7.0f)),
             uiPx, enabled ? textCol : theme.textDisabled
         );
     };
 
-    refreshBtnRect_ = { hdrRect.right() - 25.0f, hdrRect.y + 3.0f, 22.0f, 20.0f };
+    const float btnY = hdrRect.y + (compactTwoRow ? 3.0f : 4.0f);
+    const float btnH = 20.0f;
+    const float actionY = compactTwoRow ? (hdrRect.y + row1H + 2.0f) : btnY;
+
+    // Right side of action row: compact file & filter action icons
+    refreshBtnRect_ = { hdrRect.right() - 26.0f, actionY, 22.0f, btnH };
     drawIconBtn(refreshBtnRect_, kitui::IconId::ToolbarRefresh, false, theme.accent);
 
-    float bx = refreshBtnRect_.x - 4.0f;
+    float bx = refreshBtnRect_.x - 2.0f;
     if (!selectedFileKey_.empty() && onOpenFile_) {
-        openFileBtnRect_ = { bx - 22.0f, hdrRect.y + 3.0f, 22.0f, 20.0f };
+        openFileBtnRect_ = { bx - 22.0f, actionY, 22.0f, btnH };
         drawIconBtn(openFileBtnRect_, kitui::IconId::ActionOpenFile, false, theme.accent);
-        bx = openFileBtnRect_.x - 4.0f;
+        bx = openFileBtnRect_.x - 2.0f;
     } else {
         openFileBtnRect_ = {};
     }
@@ -1541,101 +2234,111 @@ void LiveChangesView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitu
     if (!selectedFileKey_.empty()) {
         const bool confirmingRevert = (revertConfirmKey_ == selectedFileKey_);
         if (confirmingRevert) {
-            revertBtnRect_ = { bx - 72.0f, hdrRect.y + 3.0f, 72.0f, 20.0f };
+            const float revW = std::max(72.0f, tr.measureWidth("Confirm?", uiPx) + 28.0f);
+            revertBtnRect_ = { bx - revW, actionY, revW, btnH };
             drawIconChip(revertBtnRect_, kitui::IconId::ActionRevert, "Confirm?", true, theme.danger, theme.danger);
         } else {
-            revertBtnRect_ = { bx - 22.0f, hdrRect.y + 3.0f, 22.0f, 20.0f };
+            revertBtnRect_ = { bx - 22.0f, actionY, 22.0f, btnH };
             drawIconBtn(revertBtnRect_, kitui::IconId::ActionRevert, false, theme.danger);
         }
-        bx = revertBtnRect_.x - 4.0f;
+        bx = revertBtnRect_.x - 2.0f;
 
-        copyBtnRect_ = { bx - 22.0f, hdrRect.y + 3.0f, 22.0f, 20.0f };
-        drawIconBtn(copyBtnRect_, kitui::IconId::ActionCopy, false, theme.textPrimary);
-        bx = copyBtnRect_.x - 4.0f;
+        copyBtnRect_ = { bx - 22.0f, actionY, 22.0f, btnH };
+        drawIconBtn(copyBtnRect_, kitui::IconId::ActionCopy, false, theme.textSecondary);
+        bx = copyBtnRect_.x - 2.0f;
     } else {
         revertBtnRect_ = {};
         copyBtnRect_ = {};
     }
 
-    diffToggleBtnRect_ = { bx - 22.0f, hdrRect.y + 3.0f, 22.0f, 20.0f };
-    drawIconBtn(
-        diffToggleBtnRect_, kitui::IconId::ToolbarDiff, showDiff_,
-        showDiff_ ? kit2d::Color { 251, 191, 36, 255 } : theme.textSecondary
-    );
-    bx = diffToggleBtnRect_.x - 4.0f;
+    if (!listOnlyMode_) {
+        diffToggleBtnRect_ = { bx - 22.0f, actionY, 22.0f, btnH };
+        drawIconBtn(
+            diffToggleBtnRect_, kitui::IconId::ToolbarDiff, showDiff_,
+            showDiff_ ? kit2d::Color { 251, 191, 36, 255 } : theme.textSecondary
+        );
+        bx = diffToggleBtnRect_.x - 2.0f;
+    } else {
+        diffToggleBtnRect_ = {};
+    }
 
-    wsBtnRect_ = { bx - 22.0f, hdrRect.y + 3.0f, 22.0f, 20.0f };
+    wsBtnRect_ = { bx - 22.0f, actionY, 22.0f, btnH };
     drawIconBtn(
         wsBtnRect_, kitui::IconId::ActionWhitespace, ignoreWhitespace_,
         ignoreWhitespace_ ? theme.accent : theme.textSecondary
     );
-    bx = wsBtnRect_.x - 4.0f;
+    bx = wsBtnRect_.x - 2.0f;
 
-    filterBtnRect_ = { bx - 22.0f, hdrRect.y + 3.0f, 22.0f, 20.0f };
+    filterBtnRect_ = { bx - 22.0f, actionY, 22.0f, btnH };
     drawIconBtn(
         filterBtnRect_, kitui::IconId::ActionFilter, sourceOnlyFilter_,
         sourceOnlyFilter_ ? theme.accent : theme.textSecondary
     );
-    bx = filterBtnRect_.x - 4.0f;
+    bx = filterBtnRect_.x - 2.0f;
 
     const bool followActive = autoSelectLatest_ && !followPaused_;
-    autoBtnRect_ = { bx - 22.0f, hdrRect.y + 3.0f, 22.0f, 20.0f };
+    autoBtnRect_ = { bx - 22.0f, actionY, 22.0f, btnH };
     drawIconBtn(
         autoBtnRect_, kitui::IconId::ActionFollow, followActive,
         followActive ? kit2d::Color { 74, 222, 128, 255 } : theme.textSecondary
     );
-    bx = autoBtnRect_.x - 4.0f;
+    bx = autoBtnRect_.x - 2.0f;
 
     if (mode_ == Mode::Session) {
-        resetBtnRect_ = { bx - 22.0f, hdrRect.y + 3.0f, 22.0f, 20.0f };
+        resetBtnRect_ = { bx - 22.0f, actionY, 22.0f, btnH };
         drawIconBtn(resetBtnRect_, kitui::IconId::ActionReset, false, { 251, 191, 36, 255 });
-        bx = resetBtnRect_.x - 4.0f;
+        bx = resetBtnRect_.x - 2.0f;
     } else {
         resetBtnRect_ = {};
     }
+    const float row2IconsLeftX = bx;
 
+    // Session/Git chip & History chip sit on Row 1 right (so Row 2 stays clean for churn + icons)
+    float r1RightX = compactTwoRow ? (hdrRect.right() - 4.0f) : bx;
     const bool isSessionMode = (mode_ == Mode::Session);
-    modeBtnRect_ = { bx - 68.0f, hdrRect.y + 3.0f, 68.0f, 20.0f };
+    const std::string modeLbl = isSessionMode ? "Session" : "Git HEAD";
+    const float modeW = std::max(74.0f, tr.measureWidth(modeLbl, uiPx) + 28.0f);
+    modeBtnRect_ = { r1RightX - modeW, btnY, modeW, btnH };
     drawIconChip(
         modeBtnRect_,
         isSessionMode ? kitui::IconId::ActionSession : kitui::IconId::ActionGitBranch,
-        isSessionMode ? "Session" : "Git",
-        true,
+        modeLbl,
+        false,
         isSessionMode ? theme.accent : kit2d::Color { 192, 132, 252, 255 },
         theme.textPrimary
     );
+    r1RightX = modeBtnRect_.x - 4.0f;
 
-    // Total session churn summary in header title
-    std::size_t totalAdd = 0, totalRem = 0;
-    for (const auto& f : changedFiles_) {
-        totalAdd += f.addedLines;
-        totalRem += f.removedLines;
-    }
-    const float titleMaxW = std::max(0.0f, modeBtnRect_.x - hdrRect.x - 14.0f);
-    if (titleMaxW >= 24.0f) {
-        std::string hdrTitle = "Changes (" + std::to_string(changedFiles_.size()) + ")";
-        if (totalAdd > 0 || totalRem > 0) {
-            hdrTitle += "   +" + std::to_string(totalAdd) + " -" + std::to_string(totalRem);
+    // History (Session mode) / Revisions (Git mode) picker — always visible in Live view
+    {
+        const bool inPastView = (mode_ == Mode::Git) ? viewingGitRevIdx_.has_value() : viewingArchivedIdx_.has_value();
+        std::string histLbl;
+        if (mode_ == Mode::Git) {
+            histLbl = (viewingGitRevIdx_.has_value() && *viewingGitRevIdx_ < gitRevisions_.size())
+                ? gitRevisions_[*viewingGitRevIdx_].shortHash
+                : "Revisions";
+        } else {
+            histLbl = viewingArchivedIdx_.has_value()
+                ? ("Past #" + std::to_string(*viewingArchivedIdx_ + 1))
+                : (savedSessions_.empty() ? "History" : ("History (" + std::to_string(savedSessions_.size()) + ")"));
         }
-        if (!transientNotice_.empty()) {
-            hdrTitle += "   |   " + transientNotice_;
-        }
-        tr.drawTextFitted(g, hdrTitle, hdrRect.x + 8.0f, hdrRect.y + (hdrH - uiLH) * 0.5f, titleMaxW, uiPx, theme.textPrimary);
+        const float histW = std::max(68.0f, tr.measureWidth(histLbl, uiPx) + 26.0f);
+        historyBtnRect_ = { r1RightX - histW, btnY, histW, btnH };
+        drawIconChip(
+            historyBtnRect_,
+            kitui::IconId::ChevronDown,
+            histLbl,
+            historyMenuOpen_ || inPastView,
+            inPastView ? kit2d::Color { 251, 191, 36, 255 } : theme.accent,
+            inPastView ? kit2d::Color { 251, 191, 36, 255 } : theme.textPrimary
+        );
+        r1RightX = historyBtnRect_.x - 4.0f;
     }
 
-    // Row 2: Movie / Replay Control Bar
-    const float movieBarH = 24.0f;
-    const float topChromeH = hdrH + movieBarH;
-    const kitui::RectF movieRect { area.x, hdrRect.bottom(), area.w, movieBarH };
-    setColor(g, theme.surface);
-    g.fillRect(kitui::draw::toIntRect(movieRect));
-    setColor(g, theme.border);
-    g.fillRect(kitui::draw::toIntRect({ movieRect.x, movieRect.bottom() - 1.0f, movieRect.w, 1.0f }));
-
-    const float mBtnY = movieRect.y + 2.0f;
-    const float mBtnH = 19.0f;
-    const bool hasFiles = !changedFiles_.empty();
-    replayBtnRect_ = { movieRect.x + 6.0f, mBtnY, 24.0f, mBtnH };
+    // Left side: playback controls + compact status/churn summary
+    const auto& activeFiles = displayedFiles();
+    const bool hasFiles = !activeFiles.empty();
+    replayBtnRect_ = { hdrRect.x + 6.0f, btnY, 22.0f, btnH };
     drawIconBtn(
         replayBtnRect_,
         moviePlaying_ ? kitui::IconId::ActionStop : kitui::IconId::ActionPlay,
@@ -1644,81 +2347,105 @@ void LiveChangesView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitu
         hasFiles
     );
 
-    float mx = replayBtnRect_.right() + 4.0f;
+    float mx = replayBtnRect_.right() + 2.0f;
     if (moviePlaying_) {
-        skipBtnRect_ = { mx, mBtnY, 24.0f, mBtnH };
+        skipBtnRect_ = { mx, btnY, 22.0f, btnH };
         drawIconBtn(skipBtnRect_, kitui::IconId::ActionSkip, false, { 251, 191, 36, 255 }, true);
-        mx = skipBtnRect_.right() + 4.0f;
+        mx = skipBtnRect_.right() + 2.0f;
     } else {
         skipBtnRect_ = {};
     }
 
-    speedBtnRect_ = { mx, mBtnY, 68.0f, mBtnH };
+    const std::string speedLbl = movieDurationLabel();
+    const float speedW = std::max(60.0f, tr.measureWidth(speedLbl, uiPx) + 28.0f);
+    speedBtnRect_ = { mx, btnY, speedW, btnH };
     drawIconChip(
         speedBtnRect_,
         kitui::IconId::ActionSpeed,
-        movieDurationLabel(),
-        (moviePacingIndex_ <= 3 || moviePacingIndex_ == 6),
+        speedLbl,
+        false,
         theme.accent,
-        theme.textPrimary,
+        theme.textSecondary,
         true
     );
 
-    prevBtnRect_ = { speedBtnRect_.right() + 4.0f, mBtnY, 22.0f, mBtnH };
-    drawIconBtn(prevBtnRect_, kitui::IconId::ActionPrev, false, theme.textPrimary, hasFiles);
+    prevBtnRect_ = { speedBtnRect_.right() + 2.0f, btnY, 20.0f, btnH };
+    drawIconBtn(prevBtnRect_, kitui::IconId::ActionPrev, false, theme.textSecondary, hasFiles);
 
-    nextBtnRect_ = { prevBtnRect_.right() + 2.0f, mBtnY, 22.0f, mBtnH };
-    drawIconBtn(nextBtnRect_, kitui::IconId::ActionNext, false, theme.textPrimary, hasFiles);
+    nextBtnRect_ = { prevBtnRect_.right() + 1.0f, btnY, 20.0f, btnH };
+    drawIconBtn(nextBtnRect_, kitui::IconId::ActionNext, false, theme.textSecondary, hasFiles);
 
-    float statusX = nextBtnRect_.right() + 8.0f;
+    float statusX = compactTwoRow ? (hdrRect.x + 8.0f) : (nextBtnRect_.right() + 8.0f);
+    const float statusY = compactTwoRow ? (hdrRect.y + row1H) : hdrRect.y;
+    const float statusRowH = compactTwoRow ? row2H : topChromeH;
+    const float rightLimitX = compactTwoRow ? row2IconsLeftX : r1RightX;
     if (followPaused_ && pausedUpdateCount_ > 0) {
-        const std::string pillTxt = "Follow paused (" + std::to_string(pausedUpdateCount_) + " new) — Resume";
-        const float pillW = std::min(220.0f, tr.measureWidth(pillTxt, uiPx) + 16.0f);
-        resumeFollowBtnRect_ = { statusX, mBtnY, pillW, mBtnH };
-        setColor(g, { 251, 191, 36, 36 });
-        g.fillRect(kitui::draw::toIntRect(resumeFollowBtnRect_));
-        setColor(g, { 251, 191, 36, 200 });
-        g.drawRect(kitui::draw::toIntRect(resumeFollowBtnRect_));
-        tr.drawTextFitted(
-            g, pillTxt, resumeFollowBtnRect_.x + 7.0f,
-            resumeFollowBtnRect_.y + (mBtnH - uiLH) * 0.5f,
-            pillW - 12.0f, uiPx, { 251, 191, 36, 255 }
-        );
-        statusX = resumeFollowBtnRect_.right() + 10.0f;
+        const std::string pillTxt = "Paused (" + std::to_string(pausedUpdateCount_) + ") — Resume";
+        const float maxPillW = std::max(0.0f, rightLimitX - statusX - 6.0f);
+        const float pillW = std::min(maxPillW, tr.measureWidth(pillTxt, uiPx) + 12.0f);
+        if (pillW >= 40.0f) {
+            resumeFollowBtnRect_ = { statusX, statusY + 2.0f, pillW, btnH };
+            setColor(g, { 251, 191, 36, 30 });
+            g.fillRect(kitui::draw::toIntRect(resumeFollowBtnRect_));
+            setColor(g, { 251, 191, 36, 170 });
+            g.drawRect(kitui::draw::toIntRect(resumeFollowBtnRect_));
+            tr.drawTextFitted(
+                g, pillTxt, resumeFollowBtnRect_.x + 6.0f,
+                resumeFollowBtnRect_.y + (btnH - uiLH) * 0.5f,
+                pillW - 10.0f, uiPx, { 251, 191, 36, 255 }
+            );
+            statusX = resumeFollowBtnRect_.right() + 8.0f;
+        } else {
+            resumeFollowBtnRect_ = {};
+        }
     } else {
         resumeFollowBtnRect_ = {};
     }
 
-    const float statusW = std::max(0.0f, movieRect.right() - statusX - 8.0f);
+    std::size_t totalAdd = 0, totalRem = 0;
+    for (const auto& f : activeFiles) {
+        totalAdd += f.addedLines;
+        totalRem += f.removedLines;
+    }
+    const float statusW = std::max(0.0f, rightLimitX - statusX - 6.0f);
     if (statusW >= 24.0f) {
-        std::string movieStatus;
-        kit2d::Color statusCol = theme.textDisabled;
-        if (moviePlaying_) {
+        std::string info;
+        kit2d::Color infoCol = theme.textSecondary;
+        if (!transientNotice_.empty()) {
+            info = transientNotice_;
+            infoCol = theme.accent;
+        } else if (moviePlaying_) {
             const std::size_t stepNum = moviePlaylistIdx_ + 1;
             const std::size_t totalSteps = std::max<std::size_t>(1, moviePlaylist_.size());
-            movieStatus = (movieIsReplay_ ? "Replay " : "Live ") +
-                std::to_string(stepNum) + "/" + std::to_string(totalSteps) +
-                (isManualMoviePacing() ? " (Manual)" : "  |  S: Skip  N/P: Hunk  R: Reviewed");
-            statusCol = theme.accent;
-        } else if (!changedFiles_.empty()) {
-            movieStatus = "J/K: Files  N/P: Hunks  R: Reviewed  F: Follow  Enter: Diff Tab";
-            statusCol = theme.textSecondary;
+            info = (movieIsReplay_ ? "Replay " : "Live ") +
+                std::to_string(stepNum) + "/" + std::to_string(totalSteps);
+            infoCol = theme.accent;
+        } else if (mode_ == Mode::Git && viewingGitRevIdx_.has_value() && activeGitRevisionSession_.has_value()) {
+            info = activeGitRevisionSession_->label + " · " + std::to_string(activeFiles.size()) + "f";
+            infoCol = { 251, 191, 36, 255 };
+        } else if (mode_ == Mode::Session && viewingArchivedIdx_.has_value() && *viewingArchivedIdx_ < savedSessions_.size()) {
+            info = savedSessions_[*viewingArchivedIdx_].label + " · " + std::to_string(activeFiles.size()) + "f";
+            infoCol = { 251, 191, 36, 255 };
         } else {
-            movieStatus = "Movie: waiting for edits";
+            info = std::to_string(activeFiles.size()) + " files";
+            if (totalAdd > 0 || totalRem > 0) {
+                info += "  +" + std::to_string(totalAdd) + " -" + std::to_string(totalRem);
+            }
         }
-        tr.drawTextFitted(g, movieStatus, statusX, movieRect.y + (movieBarH - uiLH) * 0.5f, statusW, uiPx, statusCol);
+        tr.drawTextFitted(g, info, statusX, statusY + (statusRowH - uiLH) * 0.5f, statusW, uiPx, infoCol);
     }
 
     if (moviePlaying_ && movieProgress_ > 0.0f) {
-        const float progW = std::max(2.0f, movieRect.w * movieProgress_);
+        const float progW = std::max(2.0f, hdrRect.w * movieProgress_);
         setColor(g, theme.accent);
-        g.fillRect(kitui::draw::toIntRect({ movieRect.x, movieRect.bottom() - 2.0f, progW, 2.0f }));
+        g.fillRect(kitui::draw::toIntRect({ hdrRect.x, hdrRect.bottom() - 2.0f, progW, 2.0f }));
     }
 
-    // Body layout (Stacked vs SideBySide)
+    // Body layout (list-only when docked on Left, or Stacked/SideBySide when embedded diff is enabled)
+    const bool renderEmbeddedDiff = !listOnlyMode_ && showDiff_;
     const float bodyY = area.y + topChromeH;
     const float bodyH = std::max(60.0f, area.h - topChromeH);
-    if (!showDiff_) {
+    if (!renderEmbeddedDiff) {
         listRect_ = { area.x, bodyY, area.w, bodyH };
         diffRect_ = {};
     } else if (layout == Layout::SideBySide) {
@@ -1740,7 +2467,7 @@ void LiveChangesView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitu
     // Changed Files List
     const kit2d::Rect listClip = kitui::draw::toIntRect(listRect_);
     g.setClipRect(&listClip);
-    if (changedFiles_.empty()) {
+    if (activeFiles.empty()) {
         tr.drawTextFitted(
             g, "No changes yet. Edits appear here live.",
             listRect_.x + 10.0f, listRect_.y + 12.0f,
@@ -1748,11 +2475,11 @@ void LiveChangesView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitu
         );
     } else {
         const float rowH = 26.0f;
-        for (std::size_t i = 0; i < changedFiles_.size(); ++i) {
+        for (std::size_t i = 0; i < activeFiles.size(); ++i) {
             const float ry = listRect_.y + 4.0f + static_cast<float>(i) * rowH - filesScrollY_.offset();
             if (ry + rowH < listRect_.y || ry > listRect_.bottom()) continue;
 
-            const auto& f = changedFiles_[i];
+            const auto& f = activeFiles[i];
             const bool sel = (f.displayPath == selectedFileKey_);
             const bool hov = (hoveredFileIdx_.has_value() && *hoveredFileIdx_ == i);
             const bool reviewed = (reviewedFiles_.count(f.displayPath) > 0);
@@ -1807,19 +2534,76 @@ void LiveChangesView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitu
                 rightReserve = barW + statW + 18.0f;
             }
 
-            const kit2d::Color nameCol = reviewed
-                ? theme.textDisabled
-                : (sel ? theme.textPrimary : theme.textSecondary);
-            tr.drawTextFitted(
-                g, f.displayPath, rowRect.x + 36.0f, ry + (rowH - uiLH) * 0.5f,
-                std::max(24.0f, rowRect.w - 38.0f - rightReserve), uiPx, nameCol
+            const std::size_t slashPos = f.displayPath.find_last_of("/\\");
+            const std::string fileName = (slashPos == std::string::npos)
+                ? f.displayPath
+                : f.displayPath.substr(slashPos + 1);
+            const std::string dirPath = (slashPos == std::string::npos)
+                ? std::string {}
+                : f.displayPath.substr(0, slashPos);
+
+            // Crisp semantic file icon right next to the status tag
+            const auto fileIco = kitui::IconAtlas::iconForFileName(fileName);
+            kitui::IconAtlas::instance().draw(
+                g, fileIco,
+                rowRect.x + 34.0f, ry + (rowH - 13.0f) * 0.5f, 13.0f,
+                reviewed ? theme.textDisabled : kitui::IconAtlas::defaultColor(fileIco, theme)
             );
+
+            const float textStartX = rowRect.x + 51.0f;
+            const float availTextW = std::max(24.0f, rowRect.right() - rightReserve - textStartX);
+            const float namePx = uiPx;
+            const float nameLH = tr.lineHeight(namePx);
+            const kit2d::Color nameCol = reviewed ? theme.textDisabled : theme.textPrimary;
+
+            const float fullNameW = tr.measureWidth(fileName, namePx);
+            const float drawNameW = std::min(fullNameW + 2.0f, availTextW);
+            tr.drawTextFitted(
+                g, fileName, textStartX, ry + (rowH - nameLH) * 0.5f,
+                drawNameW, namePx, nameCol
+            );
+
+            // Smaller muted directory path, truncated from the left with "..." so the nearest folder stays visible
+            const float pathStartX = textStartX + drawNameW + 7.0f;
+            const float availPathW = (rowRect.right() - rightReserve) - pathStartX;
+            if (!dirPath.empty() && availPathW >= 24.0f) {
+                const float pathPx = std::max(9.0f, uiPx - 2.0f);
+                const float pathLH = tr.lineHeight(pathPx);
+                std::string shownPath = dirPath;
+                if (tr.measureWidth(shownPath, pathPx) > availPathW) {
+                    const float ellW = tr.measureWidth("...", pathPx);
+                    const float suffixBudget = std::max(0.0f, availPathW - ellW);
+                    std::size_t lo = 0;
+                    std::size_t hi = dirPath.size();
+                    while (lo < hi) {
+                        const std::size_t mid = lo + (hi - lo) / 2;
+                        if (tr.measureWidth(std::string_view(dirPath).substr(mid), pathPx) <= suffixBudget) {
+                            hi = mid;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    }
+                    std::size_t cut = lo;
+                    // Prefer starting cleanly at a path separator if one is just ahead
+                    if (cut < dirPath.size()) {
+                        const auto nextSlash = dirPath.find('/', cut);
+                        if (nextSlash != std::string::npos && (nextSlash - cut) <= 3 && nextSlash + 1 < dirPath.size()) {
+                            cut = nextSlash;
+                        }
+                    }
+                    shownPath = (cut < dirPath.size()) ? ("..." + dirPath.substr(cut)) : "...";
+                }
+                tr.drawTextFitted(
+                    g, shownPath, pathStartX, ry + (rowH - pathLH) * 0.5f + 0.5f,
+                    availPathW, pathPx, theme.textDisabled
+                );
+            }
         }
     }
 
-    // Splitter + Live Diff Viewer
+    // Splitter + Live Diff Viewer (only when embedded diff is enabled)
     g.setClipRect(&areaClip);
-    if (showDiff_) {
+    if (renderEmbeddedDiff) {
         if (layout == Layout::SideBySide) {
             if (hoverSplit_ || draggingSplit_) {
                 setColor(g, theme.focusRing);
@@ -1841,6 +2625,121 @@ void LiveChangesView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitu
     }
 
     g.setClipRect(&areaClip);
+    // Floating History (Session mode) / Revisions (Git mode) dropdown
+    historyRowRects_.clear();
+    historyMenuRect_ = {};
+    historyClearRowRect_ = {};
+    if (historyMenuOpen_ && historyBtnRect_.w > 0.0f) {
+        const float rowH = 26.0f;
+        const float mw = std::min(300.0f, std::max(180.0f, area.w - 12.0f));
+        if (mode_ == Mode::Git) {
+            const std::size_t shownRevs = std::min<std::size_t>(gitRevisions_.size(), 14);
+            const float extraH = (shownRevs == 0) ? rowH : 0.0f;
+            const float mh = static_cast<float>(1 + shownRevs) * rowH + extraH + 8.0f;
+            const float mx = std::clamp(historyBtnRect_.right() - mw, area.x + 6.0f, std::max(area.x + 6.0f, area.right() - mw - 6.0f));
+            const float my = historyBtnRect_.bottom() + 4.0f;
+            historyMenuRect_ = { mx, my, mw, mh };
+
+            kitui::draw::drawElevation(g, theme, historyMenuRect_, 8.0f, kitui::ElevationEdge::All);
+            setColor(g, theme.surfaceElevated);
+            g.fillRect(kitui::draw::toIntRect(historyMenuRect_));
+            setColor(g, theme.focusRing);
+            g.drawRect(kitui::draw::toIntRect(historyMenuRect_));
+
+            for (std::size_t r = 0; r < 1 + shownRevs; ++r) {
+                const kitui::RectF rowR { mx + 4.0f, my + 4.0f + static_cast<float>(r) * rowH, mw - 8.0f, rowH - 2.0f };
+                historyRowRects_.push_back(rowR);
+                const bool selected = (r == 0 && !viewingGitRevIdx_.has_value()) ||
+                    (r > 0 && viewingGitRevIdx_.has_value() && *viewingGitRevIdx_ == (r - 1));
+                const bool hov = rowR.contains(lastMouseX_, lastMouseY_);
+                if (hov || selected) {
+                    setColor(g, hov ? theme.surfaceSelected : theme.surface);
+                    g.fillRect(kitui::draw::toIntRect(rowR));
+                }
+                if (selected) {
+                    setColor(g, r == 0 ? kit2d::Color { 74, 222, 128, 255 } : kit2d::Color { 251, 191, 36, 255 });
+                    g.fillRect(kitui::draw::toIntRect({ rowR.x, rowR.y + 3.0f, 3.0f, rowR.h - 6.0f }));
+                }
+                if (r == 0) {
+                    const std::string liveTxt = "Working Tree (HEAD)  ·  " + std::to_string(changedFiles_.size()) + " files";
+                    tr.drawTextFitted(g, liveTxt, rowR.x + 10.0f, rowR.y + (rowR.h - uiLH) * 0.5f, rowR.w - 16.0f, uiPx, { 74, 222, 128, 255 });
+                } else {
+                    const auto& rev = gitRevisions_[r - 1];
+                    const std::string rowTxt = rev.shortHash + "  " + rev.subject + "  (" + rev.relTime + ")";
+                    tr.drawTextFitted(g, rowTxt, rowR.x + 10.0f, rowR.y + (rowR.h - uiLH) * 0.5f, rowR.w - 16.0f, uiPx,
+                        selected ? theme.textPrimary : theme.textSecondary);
+                }
+            }
+            if (shownRevs == 0) {
+                const float emptyY = my + 4.0f + rowH;
+                tr.drawTextFitted(g, "No Git commits found", mx + 12.0f, emptyY + (rowH - uiLH) * 0.5f, mw - 24.0f, uiPx, theme.textDisabled);
+            }
+        } else {
+            const std::size_t shownSaved = std::min<std::size_t>(savedSessions_.size(), 12);
+            const bool hasSaved = (shownSaved > 0);
+            const float extraH = hasSaved ? (rowH + 6.0f) : rowH;
+            const float mh = static_cast<float>(1 + shownSaved) * rowH + extraH + 8.0f;
+            const float mx = std::clamp(historyBtnRect_.right() - mw, area.x + 6.0f, std::max(area.x + 6.0f, area.right() - mw - 6.0f));
+            const float my = historyBtnRect_.bottom() + 4.0f;
+            historyMenuRect_ = { mx, my, mw, mh };
+
+            kitui::draw::drawElevation(g, theme, historyMenuRect_, 8.0f, kitui::ElevationEdge::All);
+            setColor(g, theme.surfaceElevated);
+            g.fillRect(kitui::draw::toIntRect(historyMenuRect_));
+            setColor(g, theme.focusRing);
+            g.drawRect(kitui::draw::toIntRect(historyMenuRect_));
+
+            for (std::size_t r = 0; r < 1 + shownSaved; ++r) {
+                const kitui::RectF rowR { mx + 4.0f, my + 4.0f + static_cast<float>(r) * rowH, mw - 8.0f, rowH - 2.0f };
+                historyRowRects_.push_back(rowR);
+                const bool selected = (r == 0 && !viewingArchivedIdx_.has_value()) ||
+                    (r > 0 && viewingArchivedIdx_.has_value() && *viewingArchivedIdx_ == (r - 1));
+                const bool hov = rowR.contains(lastMouseX_, lastMouseY_);
+                if (hov || selected) {
+                    setColor(g, hov ? theme.surfaceSelected : theme.surface);
+                    g.fillRect(kitui::draw::toIntRect(rowR));
+                }
+                if (selected) {
+                    setColor(g, r == 0 ? kit2d::Color { 74, 222, 128, 255 } : kit2d::Color { 251, 191, 36, 255 });
+                    g.fillRect(kitui::draw::toIntRect({ rowR.x, rowR.y + 3.0f, 3.0f, rowR.h - 6.0f }));
+                }
+                if (r == 0) {
+                    const std::string liveTxt = "Live (Current)  ·  " + std::to_string(changedFiles_.size()) + " files";
+                    tr.drawTextFitted(g, liveTxt, rowR.x + 10.0f, rowR.y + (rowR.h - uiLH) * 0.5f, rowR.w - 16.0f, uiPx, { 74, 222, 128, 255 });
+                } else {
+                    const auto& s = savedSessions_[r - 1];
+                    const std::string rowTxt = s.label + "  (" + std::to_string(s.files.size()) + "f  +" +
+                        std::to_string(s.totalAdded) + " -" + std::to_string(s.totalRemoved) + ")";
+                    tr.drawTextFitted(g, rowTxt, rowR.x + 10.0f, rowR.y + (rowR.h - uiLH) * 0.5f, rowR.w - 16.0f, uiPx,
+                        selected ? theme.textPrimary : theme.textSecondary);
+                }
+            }
+
+            const float footerTop = my + 4.0f + static_cast<float>(1 + shownSaved) * rowH;
+            if (hasSaved) {
+                setColor(g, theme.border);
+                g.fillRect(kitui::draw::toIntRect({ mx + 6.0f, footerTop + 2.0f, mw - 12.0f, 1.0f }));
+                historyClearRowRect_ = { mx + 4.0f, footerTop + 6.0f, mw - 8.0f, rowH - 2.0f };
+                if (historyClearRowRect_.contains(lastMouseX_, lastMouseY_)) {
+                    setColor(g, { theme.danger.r, theme.danger.g, theme.danger.b, 38 });
+                    g.fillRect(kitui::draw::toIntRect(historyClearRowRect_));
+                }
+                tr.drawTextFitted(
+                    g, "Clear History",
+                    historyClearRowRect_.x + 10.0f,
+                    historyClearRowRect_.y + (historyClearRowRect_.h - uiLH) * 0.5f,
+                    historyClearRowRect_.w - 16.0f, uiPx, theme.danger
+                );
+            } else {
+                tr.drawTextFitted(
+                    g, "No saved sessions yet (.codeblast/history)",
+                    mx + 12.0f, footerTop + (rowH - uiLH) * 0.5f,
+                    mw - 24.0f, uiPx, theme.textDisabled
+                );
+            }
+        }
+    }
+
     tooltip_.render(g, theme, area);
     g.setClipRect(nullptr);
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kitui/LanguageRegistry.hpp"
 #include "kitui/SmoothScroll.hpp"
 #include "kitui/Theme.hpp"
 #include "kitui/Widgets.hpp"
@@ -31,6 +32,7 @@ struct DiffLine {
     int oldLine { 0 };
     int newLine { 0 };
     std::string text;
+    std::vector<kitui::SyntaxSpan> spans;
 };
 
 // Interactive unified code diff viewer with dual line-number gutters,
@@ -44,6 +46,10 @@ public:
     bool consumeUserScrolled() noexcept;
     void jumpToNextHunk() noexcept;
     void jumpToPrevHunk() noexcept;
+    const std::string& languageId() const noexcept { return languageId_; }
+
+    static void setGlobalSyntaxHighlightEnabled(bool enabled) noexcept;
+    static bool globalSyntaxHighlightEnabled() noexcept;
 
     void handleFrame(kitui::RectF area, const kit2d::EventFrame& frame);
     void render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::RectF area);
@@ -61,16 +67,20 @@ private:
         std::size_t removedCount { 0 };
         std::size_t addedCount { 0 };
         float weightedAdded { 0.0f };
+        float weightedRemoved { 0.0f };
     };
 
     float effectiveLpsForFile(float baseLps) const noexcept;
 
     std::string title_ { "Diff" };
     std::string subtitle_;
+    std::string languageId_ { "text" };
     std::vector<DiffLine> lines_;
     std::vector<DiffChangeGroup> changeGroups_;
     float totalWeightedAdded_ { 0.0f };
+    float totalWeightedRemoved_ { 0.0f };
     bool isNewFileDiff_ { false };
+    bool isDeletedFileDiff_ { false };
     std::size_t addedCount_ { 0 };
     std::size_t removedCount_ { 0 };
 
@@ -82,6 +92,7 @@ private:
 
     kitui::SmoothScroll scrollY_;
     kitui::RectF bodyRect_ {};
+    kitui::RectF syntaxToggleRect_ {};
 };
 
 struct GitCommitEntry {

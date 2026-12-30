@@ -27,6 +27,7 @@ public:
 
     void toggleExpanded(const std::string& dirPath);
     bool isExpanded(const std::string& dirPath) const;
+    std::string revealFilePath(const std::filesystem::path& filePath);
 
     void setFlattenPackages(bool enabled) noexcept { flattenPackages_ = enabled; }
     bool flattenPackages() const noexcept { return flattenPackages_; }

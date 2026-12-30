@@ -174,6 +174,12 @@ void AiAgentView::sendPrompt(const std::string& prompt) {
         usage_.sessionEstTokens += std::max<std::size_t>(1, prompt.size() / 4);
     }
     ptyTerminal_.writeInput(prompt + "\n");
+    const auto now = std::chrono::steady_clock::now();
+    turnActive_ = true;
+    sawTurnOutput_ = false;
+    lastTurnBusyAt_ = now;
+    typedCharsSinceEnter_ = 0;
+    if (onTurnStarted_) onTurnStarted_(displayName_);
 }
 
 bool AiAgentView::handleHeaderControls(kitui::RectF headerRect, kitui::RectF layoutBtnRect, const kit2d::EventFrame& frame) {
@@ -226,8 +232,45 @@ void AiAgentView::renderHeaderControls(kit2d::Graphics& g, const kitui::Theme& t
     }
 }
 
+void AiAgentView::tickTurnState() {
+    if (!turnActive_) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (ptyTerminal_.isBusy()) {
+        sawTurnOutput_ = true;
+        lastTurnBusyAt_ = now;
+    } else if (sawTurnOutput_ &&
+               std::chrono::duration_cast<std::chrono::milliseconds>(now - lastTurnBusyAt_).count() >= 3000) {
+        turnActive_ = false;
+        sawTurnOutput_ = false;
+        if (onTurnFinished_) onTurnFinished_(displayName_);
+    }
+}
+
 bool AiAgentView::handleFrame(kitui::RectF viewport, const kit2d::EventFrame& frame, bool hasFocus) {
     ensureStarted();
+    const auto now = std::chrono::steady_clock::now();
+    if (hasFocus) {
+        for (const auto& ev : frame.controls) {
+            if (const auto* k = std::get_if<kit2d::KeyEvent>(&ev)) {
+                if (!k->pressed) continue;
+                if (k->key == kit2d::Key::Backspace) {
+                    if (typedCharsSinceEnter_ > 0) --typedCharsSinceEnter_;
+                } else if (k->key == kit2d::Key::Enter || k->key == kit2d::Key::KeypadEnter) {
+                    // Treat Enter after >= 2 typed characters (and not already mid-turn) as a real prompt submission
+                    if (typedCharsSinceEnter_ >= 2 && !turnActive_) {
+                        turnActive_ = true;
+                        sawTurnOutput_ = false;
+                        lastTurnBusyAt_ = now;
+                        if (onTurnStarted_) onTurnStarted_(displayName_);
+                    }
+                    typedCharsSinceEnter_ = 0;
+                } else if (k->text >= 32 && k->text <= 126) {
+                    ++typedCharsSinceEnter_;
+                }
+            }
+        }
+    }
+    tickTurnState();
     return ptyTerminal_.handleFrame(viewport, frame, hasFocus);
 }
 

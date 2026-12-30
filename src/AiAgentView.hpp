@@ -51,7 +51,13 @@ public:
     std::string panelId() const { return "panel/ai/" + agentId_; }
     bool isCliAvailable() const noexcept { return cliAvailable_; }
     bool isRunning() const noexcept { return ptyTerminal_.isRunning(); }
-    bool isBusy() const noexcept { return ptyTerminal_.isBusy(); }
+    using TurnCallback = std::function<void(const std::string& agentName)>;
+
+    void setOnTurnStarted(TurnCallback cb) { onTurnStarted_ = std::move(cb); }
+    void setOnTurnFinished(TurnCallback cb) { onTurnFinished_ = std::move(cb); }
+    void tickTurnState();
+    bool isTurnActive() const noexcept { return turnActive_; }
+    bool isBusy() const noexcept { return ptyTerminal_.isBusy() || turnActive_; }
 
     void setWorkspaceRoot(const std::filesystem::path& root);
     void ensureStarted();
@@ -95,6 +101,13 @@ private:
     kitui::RectF installBtnRect_ {};
     kitui::RectF restartBtnRect_ {};
     kitui::RectF usageRefreshBtnRect_ {};
+
+    TurnCallback onTurnStarted_;
+    TurnCallback onTurnFinished_;
+    int typedCharsSinceEnter_ { 0 };
+    bool turnActive_ { false };
+    bool sawTurnOutput_ { false };
+    std::chrono::steady_clock::time_point lastTurnBusyAt_ {};
 };
 
 } // namespace codeblast

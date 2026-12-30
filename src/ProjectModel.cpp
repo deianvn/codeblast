@@ -227,6 +227,30 @@ bool ProjectModel::isExpanded(const std::string& dirPath) const {
     return expandedDirs_.count(dirPath) > 0;
 }
 
+std::string ProjectModel::revealFilePath(const std::filesystem::path& filePath) {
+    if (filePath.empty() || root_.empty()) return {};
+    std::error_code ec;
+    const std::filesystem::path target = std::filesystem::weakly_canonical(filePath, ec);
+    const std::filesystem::path resolved = ec ? filePath.lexically_normal() : target;
+    const std::string rootStr = root_.string();
+    const std::string resolvedStr = resolved.string();
+    if (resolvedStr.size() < rootStr.size() || resolvedStr.compare(0, rootStr.size(), rootStr) != 0) {
+        return {};
+    }
+    std::filesystem::path cur = resolved.parent_path();
+    int guard = 0;
+    while (!cur.empty() && guard++ < 64) {
+        const std::string curStr = cur.string();
+        expandedDirs_.insert(curStr);
+        if (curStr == rootStr) break;
+        const auto parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    expandedDirs_.insert(rootStr);
+    return resolvedStr;
+}
+
 std::vector<kitui::TreeNode> ProjectModel::buildTreeNodes(int maxDepth) const {
     std::vector<kitui::TreeNode> out;
     if (root_.empty()) return out;

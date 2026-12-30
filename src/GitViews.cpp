@@ -9,6 +9,22 @@
 namespace codeblast {
 namespace {
 
+bool g_diffSyntaxHighlightEnabled = true;
+
+kit2d::Color diffSyntaxTokenColor(kitui::TokenKind kind, const kitui::Theme& theme) noexcept {
+    switch (kind) {
+        case kitui::TokenKind::Keyword:      return theme.syntax.keyword;
+        case kitui::TokenKind::Type:         return theme.syntax.type;
+        case kitui::TokenKind::String:       return theme.syntax.stringLit;
+        case kitui::TokenKind::Comment:      return theme.syntax.comment;
+        case kitui::TokenKind::Number:       return theme.syntax.number;
+        case kitui::TokenKind::Preprocessor: return theme.syntax.preprocessor;
+        case kitui::TokenKind::Function:     return theme.syntax.function;
+        case kitui::TokenKind::Plain:        return theme.syntax.plain;
+    }
+    return theme.syntax.plain;
+}
+
 void setColor(kit2d::Graphics& g, kit2d::Color c) {
     g.setColor(c.r, c.g, c.b, c.a);
 }
@@ -80,6 +96,14 @@ float lineRevealWeight(std::string_view text) noexcept {
 // CodeDiffView
 // ============================================================================
 
+void CodeDiffView::setGlobalSyntaxHighlightEnabled(bool enabled) noexcept {
+    g_diffSyntaxHighlightEnabled = enabled;
+}
+
+bool CodeDiffView::globalSyntaxHighlightEnabled() noexcept {
+    return g_diffSyntaxHighlightEnabled;
+}
+
 void CodeDiffView::setDiff(std::string title, std::string subtitle, std::string_view unifiedDiff) {
     title_ = std::move(title);
     subtitle_ = std::move(subtitle);
@@ -87,6 +111,10 @@ void CodeDiffView::setDiff(std::string title, std::string subtitle, std::string_
     addedCount_ = 0;
     removedCount_ = 0;
     scrollY_.jumpTo(0.0f);
+
+    auto& langReg = kitui::LanguageRegistry::instance();
+    languageId_ = langReg.detectForPath(std::filesystem::path(title_)).id;
+    std::string curLangId = languageId_;
 
     int oldLine = 0;
     int newLine = 0;
@@ -111,7 +139,11 @@ void CodeDiffView::setDiff(std::string title, std::string subtitle, std::string_
                 if (bPos != std::string::npos) {
                     header = header.substr(bPos + 3);
                 }
-                lines_.push_back({ DiffLineKind::FileHeader, 0, 0, std::move(header) });
+                curLangId = langReg.detectForPath(std::filesystem::path(header)).id;
+                if (languageId_ == "text" && curLangId != "text") {
+                    languageId_ = curLangId;
+                }
+                lines_.push_back({ DiffLineKind::FileHeader, 0, 0, std::move(header), {} });
             } else if (raw.rfind("index ", 0) == 0 ||
                        raw.rfind("--- ", 0) == 0 ||
                        raw.rfind("+++ ", 0) == 0 ||
@@ -126,24 +158,36 @@ void CodeDiffView::setDiff(std::string title, std::string subtitle, std::string_
                 if (raw.rfind("new file mode", 0) == 0 ||
                     raw.rfind("deleted file mode", 0) == 0 ||
                     raw.rfind("rename ", 0) == 0) {
-                    lines_.push_back({ DiffLineKind::Info, 0, 0, std::string(raw) });
+                    lines_.push_back({ DiffLineKind::Info, 0, 0, std::string(raw), {} });
                 }
             } else if (raw.rfind("@@ ", 0) == 0) {
                 parseHunkHeader(raw, oldLine, newLine);
                 inHunk = true;
-                lines_.push_back({ DiffLineKind::HunkHeader, 0, 0, std::string(raw) });
+                lines_.push_back({ DiffLineKind::HunkHeader, 0, 0, std::string(raw), {} });
             } else if (inHunk && !raw.empty() && raw[0] == '+') {
-                lines_.push_back({ DiffLineKind::Added, 0, newLine++, expandTabs(raw.substr(1)) });
+                std::string txt = expandTabs(raw.substr(1));
+                auto spans = (lines_.size() < 4000 && curLangId != "text")
+                    ? langReg.tokenizeLine(curLangId, txt)
+                    : std::vector<kitui::SyntaxSpan> {};
+                lines_.push_back({ DiffLineKind::Added, 0, newLine++, std::move(txt), std::move(spans) });
                 ++addedCount_;
             } else if (inHunk && !raw.empty() && raw[0] == '-') {
-                lines_.push_back({ DiffLineKind::Removed, oldLine++, 0, expandTabs(raw.substr(1)) });
+                std::string txt = expandTabs(raw.substr(1));
+                auto spans = (lines_.size() < 4000 && curLangId != "text")
+                    ? langReg.tokenizeLine(curLangId, txt)
+                    : std::vector<kitui::SyntaxSpan> {};
+                lines_.push_back({ DiffLineKind::Removed, oldLine++, 0, std::move(txt), std::move(spans) });
                 ++removedCount_;
             } else if (inHunk && !raw.empty() && raw[0] == ' ') {
-                lines_.push_back({ DiffLineKind::Context, oldLine++, newLine++, expandTabs(raw.substr(1)) });
+                std::string txt = expandTabs(raw.substr(1));
+                auto spans = (lines_.size() < 4000 && curLangId != "text")
+                    ? langReg.tokenizeLine(curLangId, txt)
+                    : std::vector<kitui::SyntaxSpan> {};
+                lines_.push_back({ DiffLineKind::Context, oldLine++, newLine++, std::move(txt), std::move(spans) });
             } else if (inHunk && raw.rfind("\\ No newline", 0) == 0) {
-                lines_.push_back({ DiffLineKind::Info, 0, 0, std::string(raw) });
+                lines_.push_back({ DiffLineKind::Info, 0, 0, std::string(raw), {} });
             } else if (!raw.empty()) {
-                lines_.push_back({ DiffLineKind::Info, 0, 0, expandTabs(raw) });
+                lines_.push_back({ DiffLineKind::Info, 0, 0, expandTabs(raw), {} });
             }
         }
 
@@ -152,12 +196,13 @@ void CodeDiffView::setDiff(std::string title, std::string subtitle, std::string_
     }
 
     if (lines_.empty()) {
-        lines_.push_back({ DiffLineKind::Info, 0, 0, "No differences found (working tree clean)." });
+        lines_.push_back({ DiffLineKind::Info, 0, 0, "No differences found (working tree clean).", {} });
     }
 
-    // Build contiguous change groups & weighted reveal cost for animated diff playback
+    // Build contiguous change groups & weighted reveal/delete cost for animated diff playback
     changeGroups_.clear();
     totalWeightedAdded_ = 0.0f;
+    totalWeightedRemoved_ = 0.0f;
     bool hasContext = false;
     std::size_t i = 0;
     while (i < lines_.size()) {
@@ -173,6 +218,9 @@ void CodeDiffView::setDiff(std::string title, std::string subtitle, std::string_
                    (lines_[i].kind == DiffLineKind::Removed || lines_[i].kind == DiffLineKind::Added)) {
                 if (lines_[i].kind == DiffLineKind::Removed) {
                     ++grp.removedCount;
+                    const float w = lineRevealWeight(lines_[i].text);
+                    grp.weightedRemoved += w;
+                    totalWeightedRemoved_ += w;
                 } else {
                     ++grp.addedCount;
                     const float w = lineRevealWeight(lines_[i].text);
@@ -188,6 +236,7 @@ void CodeDiffView::setDiff(std::string title, std::string subtitle, std::string_
         }
     }
     isNewFileDiff_ = (addedCount_ > 0 && removedCount_ == 0 && !hasContext);
+    isDeletedFileDiff_ = (removedCount_ > 0 && addedCount_ == 0 && !hasContext);
 }
 
 float CodeDiffView::effectiveLpsForFile(float baseLps) const noexcept {
@@ -195,7 +244,7 @@ float CodeDiffView::effectiveLpsForFile(float baseLps) const noexcept {
     // so large 300-1000 line files finish within ~7.5s instead of building up backlog lag.
     const float floorLps = std::max(0.5f, baseLps);
     const float budgetSec = 7.5f;
-    const float workUnits = std::max(1.0f, totalWeightedAdded_);
+    const float workUnits = std::max(1.0f, totalWeightedAdded_ + totalWeightedRemoved_ * 0.7f);
     return std::max(floorLps, workUnits / budgetSec);
 }
 
@@ -211,16 +260,21 @@ float CodeDiffView::estimateMovieDuration(float linesPerSec, float minFileSec) c
     if (isNewFileDiff_) {
         return std::max(minSec, totalWeightedAdded_ / lps + 0.55f);
     }
+    if (isDeletedFileDiff_) {
+        const float delLps = lps * 1.45f;
+        return std::clamp(std::max(minSec, 0.35f + totalWeightedRemoved_ / delLps + 0.45f), minSec, 7.5f);
+    }
     if (!changeGroups_.empty()) {
         float total = 0.0f;
         for (const auto& g : changeGroups_) {
-            const float oldGlance = (g.removedCount > 0)
-                ? std::clamp(0.40f + static_cast<float>(g.removedCount) * (0.30f / lps), 0.40f, 1.15f)
+            const float oldGlance = (g.removedCount > 0) ? 0.28f : 0.0f;
+            const float delDur = (g.removedCount > 0)
+                ? std::clamp(std::max(0.28f, g.weightedRemoved) / (lps * 1.35f), 0.30f, 2.20f)
                 : 0.0f;
             const float swapNew = (g.addedCount > 0)
                 ? (std::max(0.35f, g.weightedAdded) / lps)
-                : 0.30f;
-            total += oldGlance + swapNew + 0.20f;
+                : 0.20f;
+            total += oldGlance + delDur + swapNew + 0.18f;
         }
         return std::clamp(std::max(minSec, total + 0.40f), minSec, 9.5f);
     }
@@ -280,6 +334,10 @@ void CodeDiffView::handleFrame(kitui::RectF area, const kit2d::EventFrame& frame
 
     for (const auto& ptrInput : frame.pointerEvents) {
         if (const auto* ptr = std::get_if<kit2d::PointerEvent>(&ptrInput)) {
+            if (ptr->leftClick && syntaxToggleRect_.w > 0.0f && syntaxToggleRect_.contains(ptr->x, ptr->y)) {
+                g_diffSyntaxHighlightEnabled = !g_diffSyntaxHighlightEnabled;
+                continue;
+            }
             if ((ptr->scrollY != 0 || std::fabs(ptr->scrollDeltaY) > 1e-4f) && bodyRect_.contains(ptr->x, ptr->y)) {
                 scrollY_.addWheelDelta(ptr->scrollDeltaY, ptr->scrollY, rowH * 1.5f);
                 userScrolled_ = true;
@@ -302,26 +360,27 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
     const float rowH = std::max(18.0f, std::round(codeLineH * 1.15f));
     const bool light = isLightTheme(theme);
 
-    // 1. Compact info bar below the editor tab bar (title/subtitle + +N / -M stats pills)
-    const float headerH = 28.0f;
+    // 1. Compact info strip sharing the exact code-view background (theme.background)
+    const float headerH = 24.0f;
     const kitui::RectF headerBar { area.x, area.y, area.w, headerH };
-    setColor(g, theme.surface);
+    setColor(g, theme.background);
     g.fillRect(kitui::draw::toIntRect(headerBar));
     setColor(g, theme.border);
     g.fillRect(kitui::draw::toIntRect({ headerBar.x, headerBar.bottom() - 1.0f, headerBar.w, 1.0f }));
 
     const std::string addLbl = "+" + std::to_string(addedCount_);
     const std::string delLbl = "-" + std::to_string(removedCount_);
-    const float addW = std::max(32.0f, tr.measureWidth(addLbl, smallPx) + 14.0f);
-    const float delW = std::max(32.0f, tr.measureWidth(delLbl, smallPx) + 14.0f);
-    const kitui::RectF delPill { area.right() - delW - 10.0f, area.y + 3.0f, delW, 22.0f };
-    const kitui::RectF addPill { delPill.x - addW - 6.0f, area.y + 3.0f, addW, 22.0f };
+    const float addW = std::max(28.0f, tr.measureWidth(addLbl, smallPx) + 12.0f);
+    const float delW = std::max(28.0f, tr.measureWidth(delLbl, smallPx) + 12.0f);
+    const kitui::RectF delPill { area.right() - delW - 8.0f, area.y + 3.0f, delW, 18.0f };
+    const kitui::RectF addPill { delPill.x - addW - 5.0f, area.y + 3.0f, addW, 18.0f };
 
     const kit2d::Color addBg = light ? kit2d::Color { 220, 252, 231, 255 } : kit2d::Color { 20, 74, 44, 220 };
     const kit2d::Color addFg = light ? kit2d::Color { 21, 128, 61, 255 } : kit2d::Color { 134, 239, 172, 255 };
     const kit2d::Color delBg = light ? kit2d::Color { 254, 226, 226, 255 } : kit2d::Color { 92, 26, 32, 220 };
     const kit2d::Color delFg = light ? kit2d::Color { 185, 28, 28, 255 } : kit2d::Color { 252, 165, 165, 255 };
 
+    syntaxToggleRect_ = {};
     float rightEdge = addPill.x;
     if (addPill.x > area.x + 100.0f) {
         setColor(g, addBg);
@@ -332,16 +391,39 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
         g.fillRect(kitui::draw::toIntRect(delPill));
         tr.drawTextFitted(g, delLbl, delPill.x + 7.0f, delPill.y + (delPill.h - smallLineH) * 0.5f, delPill.w - 10.0f, smallPx, delFg);
 
+        // Syntax highlighting toggle pill
+        const bool synOn = g_diffSyntaxHighlightEnabled;
+        const std::string synLbl = synOn ? "Syntax: On" : "Syntax: Off";
+        const float synW = std::max(64.0f, tr.measureWidth(synLbl, smallPx) + 12.0f);
+        const kitui::RectF synPill { addPill.x - synW - 6.0f, area.y + 3.0f, synW, 18.0f };
+        if (synPill.x > area.x + 120.0f) {
+            syntaxToggleRect_ = synPill;
+            setColor(g, synOn ? kit2d::Color { theme.accent.r, theme.accent.g, theme.accent.b, 36 } : theme.surface);
+            g.fillRect(kitui::draw::toIntRect(synPill));
+            setColor(g, synOn ? theme.accent : theme.border);
+            g.drawRect(kitui::draw::toIntRect(synPill));
+            tr.drawTextFitted(
+                g, synLbl,
+                synPill.x + 6.0f, synPill.y + (synPill.h - smallLineH) * 0.5f,
+                synPill.w - 10.0f, smallPx,
+                synOn ? theme.accent : theme.textSecondary
+            );
+            rightEdge = synPill.x;
+        }
+
         if (movieAnimActive_) {
-            const std::string repLbl = isNewFileDiff_ ? "REVEALING" : "REPLAYING";
-            const float repW = std::max(68.0f, tr.measureWidth(repLbl, smallPx) + 14.0f);
-            const kitui::RectF repPill { addPill.x - repW - 6.0f, area.y + 3.0f, repW, 22.0f };
+            const std::string repLbl = isNewFileDiff_
+                ? "REVEALING"
+                : (isDeletedFileDiff_ ? "DELETING" : "REPLAYING");
+            const kit2d::Color badgeCol = isDeletedFileDiff_ ? delFg : theme.accent;
+            const float repW = std::max(64.0f, tr.measureWidth(repLbl, smallPx) + 12.0f);
+            const kitui::RectF repPill { rightEdge - repW - 5.0f, area.y + 3.0f, repW, 18.0f };
             if (repPill.x > area.x + 120.0f) {
-                setColor(g, { theme.accent.r, theme.accent.g, theme.accent.b, 42 });
+                setColor(g, { badgeCol.r, badgeCol.g, badgeCol.b, 42 });
                 g.fillRect(kitui::draw::toIntRect(repPill));
-                setColor(g, theme.accent);
+                setColor(g, badgeCol);
                 g.drawRect(kitui::draw::toIntRect(repPill));
-                tr.drawTextFitted(g, repLbl, repPill.x + 7.0f, repPill.y + (repPill.h - smallLineH) * 0.5f, repPill.w - 10.0f, smallPx, theme.accent);
+                tr.drawTextFitted(g, repLbl, repPill.x + 7.0f, repPill.y + (repPill.h - smallLineH) * 0.5f, repPill.w - 10.0f, smallPx, badgeCol);
                 rightEdge = repPill.x;
             }
         }
@@ -367,8 +449,8 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
     const kit2d::Rect clip = kitui::draw::toIntRect(bodyRect_);
     g.setClipRect(&clip);
 
-    // Gutter background column
-    setColor(g, theme.surface);
+    // Gutter background column matches code view background for a clean unified look
+    setColor(g, theme.background);
     g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, bodyRect_.y, gutterTotalW, bodyRect_.h }));
     setColor(g, theme.border);
     g.fillRect(kitui::draw::toIntRect({ bodyRect_.x + gutter1W, bodyRect_.y, 1.0f, bodyRect_.h }));
@@ -385,13 +467,20 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
     struct RenderRow {
         std::size_t lineIdx { 0 };
         bool pulse { false };
+        float heightScale { 1.0f };    // 1.0 = full rowH, shrinks smoothly to 0.0 as line is deleted
+        float strikeProgress { 0.0f }; // 0.0 = none, 0..1 = animated red strike-through sweep
+        float fade { 1.0f };           // opacity multiplier during collapse
+    };
+    auto smoothstep01 = [](float t) noexcept {
+        t = std::clamp(t, 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
     };
     std::vector<RenderRow> rows;
     std::optional<std::size_t> focusDisplayRow;
 
     if (!movieAnimActive_) {
         rows.reserve(lines_.size());
-        for (std::size_t i = 0; i < lines_.size(); ++i) rows.push_back({ i, false });
+        for (std::size_t i = 0; i < lines_.size(); ++i) rows.push_back({ i, false, 1.0f, 0.0f, 1.0f });
     } else if (isNewFileDiff_) {
         // New file: reveal line by line using dynamic speed cap + boilerplate fast-forward
         const float effLps = effectiveLpsForFile(movieAnimLps_);
@@ -404,14 +493,54 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
                 if (weightUsed >= weightBudget && !rows.empty()) break;
                 weightUsed += w;
                 const bool isEdge = (weightUsed >= weightBudget && weightBudget < totalWeightedAdded_);
-                rows.push_back({ i, isEdge });
+                rows.push_back({ i, isEdge, 1.0f, 0.0f, 1.0f });
                 focusDisplayRow = rows.size() - 1;
             } else {
-                rows.push_back({ i, false });
+                rows.push_back({ i, false, 1.0f, 0.0f, 1.0f });
             }
         }
+    } else if (isDeletedFileDiff_) {
+        // Deleted file: briefly show the file, then sweep a red strike-through & collapse lines away
+        const float effLps = effectiveLpsForFile(movieAnimLps_) * 1.45f;
+        const float delElapsed = std::max(0.0f, movieAnimElapsed_ - 0.35f);
+        const float delBudget = delElapsed * effLps;
+        float weightBefore = 0.0f;
+        std::optional<std::size_t> firstRemainingDelRow;
+        rows.reserve(lines_.size());
+        for (std::size_t i = 0; i < lines_.size(); ++i) {
+            if (lines_[i].kind == DiffLineKind::Removed) {
+                const float w = std::max(0.15f, lineRevealWeight(lines_[i].text));
+                if (delBudget >= weightBefore + w) {
+                    // Already collapsed away
+                    weightBefore += w;
+                    continue;
+                }
+                if (delBudget <= weightBefore) {
+                    if (!firstRemainingDelRow.has_value()) firstRemainingDelRow = rows.size();
+                    rows.push_back({ i, false, 1.0f, 0.0f, 1.0f });
+                } else {
+                    const float u = std::clamp((delBudget - weightBefore) / w, 0.0f, 1.0f);
+                    const float strike = std::clamp(u / 0.45f, 0.0f, 1.0f);
+                    const float collapseU = std::clamp((u - 0.45f) / 0.55f, 0.0f, 1.0f);
+                    const float hScale = 1.0f - smoothstep01(collapseU);
+                    const float fade = (u < 0.45f) ? (1.0f - 0.25f * strike) : (0.75f * hScale);
+                    if (hScale > 0.04f) {
+                        if (!firstRemainingDelRow.has_value()) firstRemainingDelRow = rows.size();
+                        rows.push_back({ i, true, hScale, strike, fade });
+                        if (!focusDisplayRow.has_value()) focusDisplayRow = rows.size() - 1;
+                    }
+                }
+                weightBefore += w;
+            } else {
+                rows.push_back({ i, false, 1.0f, 0.0f, 1.0f });
+            }
+        }
+        if (!focusDisplayRow.has_value()) {
+            if (firstRemainingDelRow.has_value()) focusDisplayRow = *firstRemainingDelRow;
+            else if (!rows.empty()) focusDisplayRow = rows.size() - 1;
+        }
     } else if (!changeGroups_.empty()) {
-        // Modified file: scroll to each change group, show old lines briefly, then swap in new lines
+        // Modified file: scroll to each change group -> glance old -> strike & collapse deleted lines -> stream new lines
         const float lps = effectiveLpsForFile(movieAnimLps_);
         std::size_t grpCursor = 0;
         float grpTimeOffset = 0.0f;
@@ -421,36 +550,70 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
         while (i < lines_.size()) {
             if (grpCursor < changeGroups_.size() && i == changeGroups_[grpCursor].startIdx) {
                 const auto& grp = changeGroups_[grpCursor];
-                const float oldGlance = (grp.removedCount > 0)
-                    ? std::clamp(0.40f + static_cast<float>(grp.removedCount) * (0.30f / lps), 0.40f, 1.15f)
+                const float oldGlance = (grp.removedCount > 0) ? 0.28f : 0.0f;
+                const float delDur = (grp.removedCount > 0)
+                    ? std::clamp(std::max(0.28f, grp.weightedRemoved) / (lps * 1.35f), 0.30f, 2.20f)
                     : 0.0f;
                 const float swapNew = (grp.addedCount > 0)
                     ? (std::max(0.35f, grp.weightedAdded) / lps)
-                    : 0.30f;
-                const float grpDur = oldGlance + swapNew + 0.20f;
+                    : 0.20f;
+                const float grpDur = oldGlance + delDur + swapNew + 0.18f;
 
                 if (movieAnimElapsed_ < grpTimeOffset) {
                     // Upcoming group: still showing old code (Removed lines)
                     for (std::size_t j = grp.startIdx; j < grp.endIdx; ++j) {
-                        if (lines_[j].kind == DiffLineKind::Removed) rows.push_back({ j, false });
+                        if (lines_[j].kind == DiffLineKind::Removed) rows.push_back({ j, false, 1.0f, 0.0f, 1.0f });
                     }
                 } else if (movieAnimElapsed_ >= grpTimeOffset + grpDur) {
                     // Completed group: already swapped to new code (Added lines)
                     for (std::size_t j = grp.startIdx; j < grp.endIdx; ++j) {
-                        if (lines_[j].kind == DiffLineKind::Added) rows.push_back({ j, false });
+                        if (lines_[j].kind == DiffLineKind::Added) rows.push_back({ j, false, 1.0f, 0.0f, 1.0f });
                     }
                 } else {
-                    // Active group: Phase 1 shows old code, Phase 2 swaps in new code line-by-line
                     const float localT = movieAnimElapsed_ - grpTimeOffset;
                     if (localT < oldGlance) {
+                        // Phase 1: Highlight old lines before deleting
                         for (std::size_t j = grp.startIdx; j < grp.endIdx; ++j) {
                             if (lines_[j].kind == DiffLineKind::Removed) {
-                                rows.push_back({ j, true });
+                                rows.push_back({ j, true, 1.0f, 0.0f, 1.0f });
                                 if (!focusDisplayRow.has_value()) focusDisplayRow = rows.size() - 1;
                             }
                         }
+                    } else if (localT < oldGlance + delDur && grp.removedCount > 0) {
+                        // Phase 2: Animate deletion — strike-through left-to-right & smooth height collapse
+                        const std::size_t groupStartDisplayRow = rows.size();
+                        const float delT = localT - oldGlance;
+                        const float totalW = std::max(0.25f, grp.weightedRemoved);
+                        const float delBudget = (delT / std::max(0.05f, delDur)) * totalW;
+                        float weightBefore = 0.0f;
+                        for (std::size_t j = grp.startIdx; j < grp.endIdx; ++j) {
+                            if (lines_[j].kind != DiffLineKind::Removed) continue;
+                            const float w = lineRevealWeight(lines_[j].text);
+                            if (delBudget >= weightBefore + w) {
+                                weightBefore += w;
+                                continue;
+                            }
+                            if (delBudget <= weightBefore) {
+                                rows.push_back({ j, false, 1.0f, 0.0f, 1.0f });
+                            } else {
+                                const float u = std::clamp((delBudget - weightBefore) / std::max(0.05f, w), 0.0f, 1.0f);
+                                const float strike = std::clamp(u / 0.45f, 0.0f, 1.0f);
+                                const float collapseU = std::clamp((u - 0.45f) / 0.55f, 0.0f, 1.0f);
+                                const float hScale = 1.0f - smoothstep01(collapseU);
+                                const float fade = (u < 0.45f) ? (1.0f - 0.25f * strike) : (0.75f * hScale);
+                                if (hScale > 0.04f) {
+                                    rows.push_back({ j, true, hScale, strike, fade });
+                                    if (!focusDisplayRow.has_value()) focusDisplayRow = rows.size() - 1;
+                                }
+                            }
+                            weightBefore += w;
+                        }
+                        if (!focusDisplayRow.has_value() && !rows.empty()) {
+                            focusDisplayRow = std::min(groupStartDisplayRow, rows.size() - 1);
+                        }
                     } else {
-                        const float swapT = localT - oldGlance;
+                        // Phase 3: Stream new replacement lines in line-by-line
+                        const float swapT = localT - oldGlance - delDur;
                         const float weightBudget = std::max(0.5f, swapT * lps + 0.5f);
                         float weightUsed = 0.0f;
                         for (std::size_t j = grp.startIdx; j < grp.endIdx; ++j) {
@@ -458,7 +621,7 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
                                 if (weightUsed >= weightBudget && weightUsed > 0.0f) break;
                                 weightUsed += lineRevealWeight(lines_[j].text);
                                 const bool isEdge = (weightUsed >= weightBudget && weightBudget < grp.weightedAdded);
-                                rows.push_back({ j, isEdge });
+                                rows.push_back({ j, isEdge, 1.0f, 0.0f, 1.0f });
                                 focusDisplayRow = rows.size() - 1;
                             }
                         }
@@ -471,42 +634,65 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
                 i = grp.endIdx;
                 ++grpCursor;
             } else {
-                rows.push_back({ i, false });
+                rows.push_back({ i, false, 1.0f, 0.0f, 1.0f });
                 ++i;
             }
         }
     } else {
         rows.reserve(lines_.size());
-        for (std::size_t i = 0; i < lines_.size(); ++i) rows.push_back({ i, false });
+        for (std::size_t i = 0; i < lines_.size(); ++i) rows.push_back({ i, false, 1.0f, 0.0f, 1.0f });
     }
 
-    const float contentH = static_cast<float>(rows.size()) * rowH + 24.0f;
+    // Compute variable-height row Y offsets (supports smooth height collapse on deleted lines)
+    float totalRowsH = 0.0f;
+    float focusRowY = 0.0f;
+    for (std::size_t ri = 0; ri < rows.size(); ++ri) {
+        if (focusDisplayRow.has_value() && ri == *focusDisplayRow) {
+            focusRowY = totalRowsH;
+        }
+        totalRowsH += rowH * rows[ri].heightScale;
+    }
+    const float contentH = totalRowsH + 24.0f;
     const float maxScroll = std::max(0.0f, contentH - bodyRect_.h);
 
-    // Smooth auto-scroll during movie playback so active swap / new-file reveal stays centered
+    // Smooth auto-scroll during movie playback so active delete / swap / reveal stays centered
     if (movieAnimActive_ && focusDisplayRow.has_value() && bodyRect_.h > rowH * 2.0f) {
-        const float focusY = static_cast<float>(*focusDisplayRow) * rowH;
         const float anchorRatio = isNewFileDiff_ ? 0.72f : 0.42f;
-        const float targetScroll = std::clamp(focusY - bodyRect_.h * anchorRatio, 0.0f, maxScroll);
+        const float targetScroll = std::clamp(focusRowY - bodyRect_.h * anchorRatio, 0.0f, maxScroll);
         const float cur = scrollY_.offset();
         const float next = cur + (targetScroll - cur) * 0.16f;
         scrollY_.jumpTo(std::fabs(targetScroll - next) < 0.5f ? targetScroll : next, maxScroll);
     }
 
+    auto scaleAlpha = [](kit2d::Color c, float factor) noexcept -> kit2d::Color {
+        c.a = static_cast<std::uint8_t>(std::clamp(std::lround(static_cast<float>(c.a) * factor), 0L, 255L));
+        return c;
+    };
+
     const float scrollOff = scrollY_.offset();
-    const std::size_t firstRow = scrollOff > 0.0f ? static_cast<std::size_t>(scrollOff / rowH) : 0;
-    const std::size_t maxVisible = static_cast<std::size_t>(bodyRect_.h / rowH) + 3;
-    const std::size_t endRow = std::min(rows.size(), firstRow + maxVisible);
-
-    for (std::size_t ri = firstRow; ri < endRow; ++ri) {
+    float curY = bodyRect_.y + 4.0f - scrollOff;
+    for (std::size_t ri = 0; ri < rows.size(); ++ri) {
         const auto& rr = rows[ri];
-        const auto& dl = lines_[rr.lineIdx];
-        const float y = bodyRect_.y + 4.0f + static_cast<float>(ri) * rowH - scrollOff;
-        if (y + rowH < bodyRect_.y || y > bodyRect_.bottom()) continue;
+        const float curRowH = rowH * rr.heightScale;
+        const float y = curY;
+        curY += curRowH;
+        if (y + curRowH < bodyRect_.y) continue;
+        if (y > bodyRect_.bottom()) break;
 
-        const kitui::RectF rowRect { bodyRect_.x, y, bodyRect_.w, rowH };
-        const float textY = y + (rowH - codeLineH) * 0.5f;
-        const float smallY = y + (rowH - smallLineH) * 0.5f;
+        const auto& dl = lines_[rr.lineIdx];
+        const kitui::RectF rowRect { bodyRect_.x, y, bodyRect_.w, curRowH };
+        const float textY = y + (curRowH - codeLineH) * 0.5f;
+        const float smallY = y + (curRowH - smallLineH) * 0.5f;
+
+        // Clip collapsing rows to their shrinking height intersected with bodyRect_
+        const bool isCollapsing = (rr.heightScale < 0.999f);
+        if (isCollapsing) {
+            const float cTop = std::max(bodyRect_.y, y);
+            const float cBot = std::min(bodyRect_.bottom(), y + curRowH);
+            if (cBot <= cTop) continue;
+            const kit2d::Rect rowClip = kitui::draw::toIntRect({ bodyRect_.x, cTop, bodyRect_.w, cBot - cTop });
+            g.setClipRect(&rowClip);
+        }
 
         if (dl.kind == DiffLineKind::FileHeader) {
             setColor(g, theme.surfaceElevated);
@@ -515,6 +701,7 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
             g.fillRect(kitui::draw::toIntRect({ rowRect.x, rowRect.y, rowRect.w, 1.0f }));
             g.fillRect(kitui::draw::toIntRect({ rowRect.x, rowRect.bottom() - 1.0f, rowRect.w, 1.0f }));
             tr.drawTextFitted(g, dl.text, bodyRect_.x + 12.0f, smallY, bodyRect_.w - 24.0f, smallPx, theme.accent);
+            if (isCollapsing) g.setClipRect(&clip);
             continue;
         }
 
@@ -522,11 +709,13 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
             setColor(g, hunkBg);
             g.fillRect(kitui::draw::toIntRect(rowRect));
             tr.drawTextFitted(g, dl.text, bodyRect_.x + gutterTotalW + 10.0f, smallY, bodyRect_.w - gutterTotalW - 20.0f, smallPx, theme.accent);
+            if (isCollapsing) g.setClipRect(&clip);
             continue;
         }
 
         if (dl.kind == DiffLineKind::Info) {
             tr.drawTextFitted(g, dl.text, bodyRect_.x + gutterTotalW + 10.0f, smallY, bodyRect_.w - gutterTotalW - 20.0f, smallPx, theme.textSecondary);
+            if (isCollapsing) g.setClipRect(&clip);
             continue;
         }
 
@@ -538,25 +727,26 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
                     g.fillRect(kitui::draw::toIntRect(rowRect));
                 }
                 setColor(g, addFg);
-                g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, y, 3.0f, rowH }));
+                g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, y, 3.0f, curRowH }));
             } else {
                 setColor(g, rr.pulse ? rowAddPulseBg : rowAddBg);
                 g.fillRect(kitui::draw::toIntRect(rowRect));
                 setColor(g, gutterAddBg);
-                g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, y, gutterTotalW, rowH }));
+                g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, y, gutterTotalW, curRowH }));
                 if (rr.pulse) {
                     setColor(g, theme.accent);
-                    g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, y, 3.0f, rowH }));
+                    g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, y, 3.0f, curRowH }));
                 }
             }
         } else if (dl.kind == DiffLineKind::Removed) {
-            setColor(g, rowDelBg);
+            const kit2d::Color delPulseBg = light ? kit2d::Color { 254, 202, 202, 255 } : kit2d::Color { 122, 32, 40, 230 };
+            setColor(g, scaleAlpha(rr.pulse ? delPulseBg : rowDelBg, rr.fade));
             g.fillRect(kitui::draw::toIntRect(rowRect));
-            setColor(g, gutterDelBg);
-            g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, y, gutterTotalW, rowH }));
+            setColor(g, scaleAlpha(gutterDelBg, rr.fade));
+            g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, y, gutterTotalW, curRowH }));
             if (rr.pulse) {
-                setColor(g, delFg);
-                g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, y, 3.0f, rowH }));
+                setColor(g, scaleAlpha(delFg, rr.fade));
+                g.fillRect(kitui::draw::toIntRect({ bodyRect_.x, y, 3.0f, curRowH }));
             }
         }
 
@@ -564,28 +754,60 @@ void CodeDiffView::render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::
         if (dl.oldLine > 0) {
             const std::string ln = std::to_string(dl.oldLine);
             const float w = tr.measureWidth(ln, smallPx);
-            tr.drawTextFitted(g, ln, bodyRect_.x + gutter1W - w - 6.0f, smallY, gutter1W - 8.0f, smallPx, theme.textDisabled);
+            tr.drawTextFitted(g, ln, bodyRect_.x + gutter1W - w - 6.0f, smallY, gutter1W - 8.0f, smallPx, scaleAlpha(theme.textDisabled, rr.fade));
         }
         if (dl.newLine > 0) {
             const std::string ln = std::to_string(dl.newLine);
             const float w = tr.measureWidth(ln, smallPx);
-            tr.drawTextFitted(g, ln, bodyRect_.x + gutterTotalW - w - 6.0f, smallY, gutter2W - 8.0f, smallPx, theme.textDisabled);
+            tr.drawTextFitted(g, ln, bodyRect_.x + gutterTotalW - w - 6.0f, smallY, gutter2W - 8.0f, smallPx, scaleAlpha(theme.textDisabled, rr.fade));
         }
 
         // Sign column (+ / -)
         if (dl.kind == DiffLineKind::Added) {
             tr.drawTextFitted(g, "+", bodyRect_.x + gutterTotalW + 6.0f, textY, signW, codePx, addFg);
         } else if (dl.kind == DiffLineKind::Removed) {
-            tr.drawTextFitted(g, "-", bodyRect_.x + gutterTotalW + 6.0f, textY, signW, codePx, delFg);
+            tr.drawTextFitted(g, "-", bodyRect_.x + gutterTotalW + 6.0f, textY, signW, codePx, scaleAlpha(delFg, rr.fade));
         }
 
-        // Code line
-        const kit2d::Color codeColor = (dl.kind == DiffLineKind::Added && !isNewFileDiff_)
-            ? (light ? kit2d::Color { 15, 68, 35, 255 } : kit2d::Color { 220, 252, 231, 255 })
-            : (dl.kind == DiffLineKind::Removed)
-                ? (light ? kit2d::Color { 127, 29, 29, 255 } : kit2d::Color { 254, 215, 215, 255 })
-                : theme.textPrimary;
-        tr.drawTextFitted(g, dl.text, codeX, textY, codeW, codePx, codeColor);
+        // Code line (optional precomputed per-language syntax highlighting)
+        if (g_diffSyntaxHighlightEnabled && !dl.spans.empty()) {
+            const float maxX = codeX + codeW;
+            float curX = codeX;
+            const std::string_view sv(dl.text);
+            for (const auto& sp : dl.spans) {
+                if (sp.startCol >= sv.size() || curX >= maxX) break;
+                const std::size_t len = std::min(sp.length, sv.size() - sp.startCol);
+                if (len == 0) continue;
+                const std::string_view tok = sv.substr(sp.startCol, len);
+                const float tokW = tr.measureWidth(tok, codePx);
+                const kit2d::Color tokCol = scaleAlpha(diffSyntaxTokenColor(sp.kind, theme), rr.fade);
+                if (curX + tokW <= maxX) {
+                    tr.drawText(g, tok, curX, textY, codePx, tokCol);
+                } else {
+                    tr.drawTextFitted(g, tok, curX, textY, maxX - curX, codePx, tokCol);
+                    break;
+                }
+                curX += tokW;
+            }
+        } else {
+            const kit2d::Color codeColor = (dl.kind == DiffLineKind::Added && !isNewFileDiff_)
+                ? (light ? kit2d::Color { 15, 68, 35, 255 } : kit2d::Color { 220, 252, 231, 255 })
+                : (dl.kind == DiffLineKind::Removed)
+                    ? scaleAlpha(light ? kit2d::Color { 127, 29, 29, 255 } : kit2d::Color { 254, 215, 215, 255 }, rr.fade)
+                    : theme.textPrimary;
+            tr.drawTextFitted(g, dl.text, codeX, textY, codeW, codePx, codeColor);
+        }
+
+        // Animated red strike-through sweep across the code text as a line is deleted
+        if (rr.strikeProgress > 0.01f && !dl.text.empty()) {
+            const float textW = std::min(codeW, std::max(24.0f, tr.measureWidth(dl.text, codePx)));
+            const float strikeW = textW * std::clamp(rr.strikeProgress, 0.0f, 1.0f);
+            const float strikeY = std::floor(y + curRowH * 0.5f);
+            setColor(g, scaleAlpha(delFg, std::min(1.0f, rr.fade + 0.25f)));
+            g.fillRect(kitui::draw::toIntRect({ codeX, strikeY, strikeW, 2.0f }));
+        }
+
+        if (isCollapsing) g.setClipRect(&clip);
     }
 
     // Subtle vertical scrollbar thumb

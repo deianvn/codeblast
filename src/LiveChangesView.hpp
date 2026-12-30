@@ -37,6 +37,23 @@ struct LiveChangedFile {
     bool updatedWhileFrozen { false };
 };
 
+struct GitRevisionEntry {
+    std::string shortHash;
+    std::string subject;
+    std::string relTime;
+    std::filesystem::path repoRoot;
+};
+
+struct SavedLiveSession {
+    std::string id; // filename stem inside <workspace>/.codeblast/history/
+    std::string label;
+    std::string agentName;
+    std::size_t totalAdded { 0 };
+    std::size_t totalRemoved { 0 };
+    std::vector<LiveChangedFile> files;
+    std::unordered_map<std::string, std::string> diffsByPath;
+};
+
 // Full-screen Live Changes + Live Diff + Movie/Replay inspector.
 class LiveChangesView {
 public:
@@ -47,6 +64,7 @@ public:
 
     using OpenFileCallback = std::function<void(const std::filesystem::path&)>;
     using OpenDiffCallback = std::function<void(const std::string& fileKey, const std::string& title, const std::string& subtitle, const std::string& unifiedDiff)>;
+    using LivePreviewCallback = std::function<void(const std::string& fileKey, const std::string& title, const std::string& subtitle, const std::string& unifiedDiff, bool activateTab)>;
 
     explicit LiveChangesView(std::filesystem::path workspaceRoot = {});
     ~LiveChangesView();
@@ -58,8 +76,21 @@ public:
     void ensureBaselineCaptured();
     void pollNow();
 
+    // When true, LiveChangesView renders only the changed-files list & compact controls
+    // (designed for the docked Left panel) and routes live diff previews to the reusable editor tab.
+    void setListOnlyMode(bool listOnly) noexcept { listOnlyMode_ = listOnly; }
+    bool isListOnlyMode() const noexcept { return listOnlyMode_; }
+    void setExternalDiffView(CodeDiffView* view) noexcept { externalDiffView_ = view; }
+
+    // Called when an AI agent starts a new turn: archives current non-empty session for rewatch
+    // and automatically resets the Session baseline for the new turn.
+    void beginNewAiTurn(const std::string& agentName);
+    void onAiTurnFinished(const std::string& agentName);
+    std::size_t savedSessionCount() const noexcept { return savedSessions_.size(); }
+
     void setOnOpenFile(OpenFileCallback cb) { onOpenFile_ = std::move(cb); }
     void setOnOpenDiff(OpenDiffCallback cb) { onOpenDiff_ = std::move(cb); }
+    void setOnLivePreview(LivePreviewCallback cb) { onLivePreview_ = std::move(cb); }
 
     void setMovieConfig(float linesPerSec, float minFileSec, bool animateEdits) noexcept;
     float movieLinesPerSec() const noexcept { return movieLinesPerSec_; }
@@ -92,11 +123,23 @@ private:
     };
 
     void captureSessionBaselineAsync();
+    void archiveCurrentSessionIfNonEmpty(const std::string& fallbackAgent);
+    void loadSavedSessionsFromDisk();
+    void saveSessionToDisk(const SavedLiveSession& session) const;
+    void clearSavedHistory();
+    void selectArchivedSession(std::optional<std::size_t> idx);
+    void refreshGitRevisionsAsync();
+    void loadGitRevisionAsync(const GitRevisionEntry& rev);
+    void selectGitRevision(std::optional<std::size_t> idx);
     void triggerPoll();
     void applyPendingSnapshot();
     void openDiffForFile(const LiveChangedFile& f);
+    void emitLivePreview(const std::string& fileKey, const std::string& title, const std::string& subtitle, const std::string& diffContent, bool activateTab);
+    CodeDiffView& activeDiffView() noexcept { return (listOnlyMode_ && externalDiffView_) ? *externalDiffView_ : diffView_; }
+    const CodeDiffView& activeDiffView() const noexcept { return (listOnlyMode_ && externalDiffView_) ? *externalDiffView_ : diffView_; }
     void revertSelectedFile();
     void copySelectedPathToClipboard();
+    const std::vector<LiveChangedFile>& displayedFiles() const noexcept;
 
     void startSessionReplay();
     void stopMoviePlayback();
@@ -111,6 +154,9 @@ private:
     std::filesystem::path workspaceRoot_;
     OpenFileCallback onOpenFile_;
     OpenDiffCallback onOpenDiff_;
+    LivePreviewCallback onLivePreview_;
+    bool listOnlyMode_ { false };
+    CodeDiffView* externalDiffView_ { nullptr };
 
     Mode mode_ { Mode::Session };
     bool autoSelectLatest_ { true };
@@ -164,6 +210,20 @@ private:
     std::chrono::steady_clock::time_point lastPollTime_ {};
 
     std::vector<LiveChangedFile> changedFiles_;
+    std::vector<SavedLiveSession> savedSessions_;
+    std::optional<std::size_t> viewingArchivedIdx_;
+    std::vector<GitRevisionEntry> gitRevisions_;
+    std::optional<std::size_t> viewingGitRevIdx_;
+    std::optional<SavedLiveSession> activeGitRevisionSession_;
+    std::optional<std::vector<GitRevisionEntry>> pendingGitRevisions_;
+    std::optional<SavedLiveSession> pendingGitRevisionSession_;
+    std::string currentSessionAgent_ { "Session" };
+    std::size_t sessionCounter_ { 1 };
+    bool historyMenuOpen_ { false };
+    kitui::RectF historyBtnRect_ {};
+    kitui::RectF historyMenuRect_ {};
+    kitui::RectF historyClearRowRect_ {};
+    std::vector<kitui::RectF> historyRowRects_;
     std::string selectedFileKey_;
     std::string lastRenderedDiffKey_;
     std::string lastRenderedDiffContent_;

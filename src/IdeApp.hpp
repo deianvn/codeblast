@@ -70,6 +70,7 @@ enum class MainViewMode : std::uint8_t {
 
 struct AppearanceSettings {
     kitui::ThemePreset themePreset { kitui::ThemePreset::Dark };
+    std::string customThemeFile {};
     float codeFontPx { 13.0f };
     float uiFontPx { 12.0f };
     float lineHeightMultiplier { 1.20f };
@@ -77,6 +78,9 @@ struct AppearanceSettings {
     float leftPanelWidth { 360.0f };
     float rightPanelWidth { 380.0f };
     float bottomPanelHeight { 340.0f };
+    bool leftPanelOpen { true };
+    bool flattenPackages { false };
+    std::vector<std::string> hiddenViews {};
     float movieLinesPerSec { 5.0f };
     float movieMinFileSec { 2.0f };
     bool movieAnimateEdits { true };
@@ -94,6 +98,10 @@ public:
     void newScratchTab();
     bool saveActiveTab();
     void closeTab(std::size_t index);
+    void closeOtherTabs(std::size_t keepIndex);
+    void closeTabsToLeft(std::size_t index);
+    void closeTabsToRight(std::size_t index);
+    void closeAllTabs();
     void triggerBuild();
     void runCMakeTask(const std::string& taskId);
     void refreshArchitecture(bool async = true);
@@ -112,7 +120,7 @@ public:
     void handleFrame(const kit2d::EventFrame& frame, int logicalW, int logicalH);
     void render(kit2d::Graphics& g, int logicalW, int logicalH);
     kit2d::SystemCursor desiredCursor() const noexcept {
-        if (openModalOpen_ || settingsModalOpen_ || fixPromptModalOpen_ || remoteModalOpen_ || aiStatusModalOpen_ || contextMenuOpen_ || fileContextMenuOpen_ || createModalOpen_ || !openMenuId_.empty()) {
+        if (openModalOpen_ || settingsModalOpen_ || fixPromptModalOpen_ || remoteModalOpen_ || aiStatusModalOpen_ || contextMenuOpen_ || fileContextMenuOpen_ || tabContextMenuOpen_ || createModalOpen_ || viewsModalOpen_ || !openMenuId_.empty()) {
             return kit2d::SystemCursor::Default;
         }
         if (liveChanges_ && mainViewMode_ == MainViewMode::Code && activeTabIndex_ < tabs_.size()) {
@@ -192,6 +200,7 @@ private:
     void runBuildCommand(const std::string& label, const std::string& command);
     void renderTopBar(kit2d::Graphics& g, kitui::RectF bar);
     void renderMenuDropdown(kit2d::Graphics& g, int logicalW, int logicalH);
+    void renderTabOverflowMenu(kit2d::Graphics& g, int logicalW, int logicalH);
     bool handleMenuBarFrame(kit2d::EventFrame const& frame, kitui::RectF menuBar);
     void renderCenterWorkspace(kit2d::Graphics& g, kitui::RectF area);
     void renderPanelContent(kit2d::Graphics& g, const std::string& panelId, kitui::RectF content);
@@ -206,11 +215,19 @@ private:
     void openFileContextMenu(float x, float y, const std::filesystem::path& targetPath);
     void renderFileContextMenu(kit2d::Graphics& g, int logicalW, int logicalH);
     bool handleFileContextMenu(const kit2d::EventFrame& frame);
+    void openTabContextMenu(float x, float y, std::size_t tabIndex);
+    void renderTabContextMenu(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleTabContextMenu(const kit2d::EventFrame& frame);
     void openCreateModal(const std::string& kindId, const std::string& titleLabel);
     void renderCreateModal(kit2d::Graphics& g, int logicalW, int logicalH);
     bool handleCreateModal(const kit2d::EventFrame& frame);
+    void openViewsModal();
+    void syncHiddenViewsToSettings();
+    void renderViewsModal(kit2d::Graphics& g, int logicalW, int logicalH);
+    bool handleViewsModal(const kit2d::EventFrame& frame);
     void runGitActionForPath(const std::string& gitAction, const std::filesystem::path& targetPath);
     void openDiffTab(const std::string& tabId, const std::string& tabTitle, const std::string& headerTitle, const std::string& subtitle, std::string_view unifiedDiff);
+    void updateLiveDiffTab(const std::string& fileKey, const std::string& headerTitle, const std::string& subtitle, const std::string& unifiedDiff, bool activateTab);
     void openLiveChangesTab();
     void openGitHistoryTab(const std::filesystem::path& targetPath, const std::filesystem::path& repoDir, std::string_view formattedLog);
     void openCommitDiff(const GitHistoryView& history, const GitCommitEntry& commit);
@@ -259,6 +276,7 @@ private:
     kitui::RectF termNewBtnRect_ {};
     bool terminalFocused_ { true }; // AI-first: AI Terminal ready for input by default
     bool projectTreeFocused_ { false };
+    bool livePanelFocused_ { false };
     std::vector<std::unique_ptr<AiAgentView>> aiAgentViews_;
     std::shared_ptr<LiveChangesView> liveChanges_;
     std::string focusedAiPanelId_;
@@ -295,6 +313,17 @@ private:
     std::string hoveredSubmenuItemId_;
     std::vector<kitui::RectF> tabRects_;
     std::vector<kitui::RectF> tabCloseRects_;
+    kitui::RectF tabStripRect_ {};
+    kitui::RectF tabOverflowBtnRect_ {};
+    kitui::RectF tabOverflowMenuRect_ {};
+    std::vector<std::size_t> hiddenTabIndices_;
+    std::vector<kitui::RectF> tabOverflowRowRects_;
+    float tabScrollX_ { 0.0f };
+    float tabMaxScrollX_ { 0.0f };
+    bool tabOverflowMenuOpen_ { false };
+    std::size_t lastVisibleTabIndex_ { static_cast<std::size_t>(-1) };
+    std::size_t lastClickedTabIndex_ { static_cast<std::size_t>(-1) };
+    std::chrono::steady_clock::time_point lastTabClickTime_ {};
     kitui::RectF editorRect_ {};
 
     // Find bar state
@@ -350,6 +379,15 @@ private:
     bool fileContextMenuOpen_ { false };
     float fileContextMenuX_ { 0.0f };
     float fileContextMenuY_ { 0.0f };
+
+    // Editor Tab Bar Right-Click Context Menu
+    bool tabContextMenuOpen_ { false };
+    float tabContextMenuX_ { 0.0f };
+    float tabContextMenuY_ { 0.0f };
+    std::size_t tabContextTargetIdx_ { 0 };
+    kitui::RectF tabContextMenuRect_ {};
+    std::vector<SettingsActionRect> tabContextItemRects_;
+    std::string tabContextHoveredId_;
     std::filesystem::path fileCtxTargetPath_;
     std::filesystem::path fileCtxTargetDir_;
     std::vector<PluginFileTemplate> fileCtxTemplates_;
@@ -362,6 +400,15 @@ private:
     std::vector<SettingsActionRect> fileCtxSubItemRects_;
 
     bool createModalOpen_ { false };
+    // Searchable Views Manager modal (show/hide Left/Bottom/Right rail views)
+    bool viewsModalOpen_ { false };
+    kitui::TextInputState viewsSearchInput_;
+    std::size_t viewsSelectedIdx_ { 0 };
+    kitui::RectF viewsModalRect_ {};
+    kitui::RectF viewsSearchRect_ {};
+    kitui::RectF viewsShowAllBtnRect_ {};
+    kitui::RectF viewsCloseBtnRect_ {};
+    std::vector<std::pair<std::string, kitui::RectF>> viewsRowRects_;
     std::string createModalKindId_;
     std::string createModalTitle_;
     kitui::TextInputState createModalInput_;
