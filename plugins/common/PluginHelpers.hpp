@@ -40,8 +40,9 @@ struct Palette {
     static constexpr CodeBlastStyleSpan namespaceSym(size_t s, size_t l) { return make(s, l, 209, 154, 102, CODEBLAST_TOKEN_NAMESPACE); }
     static constexpr CodeBlastStyleSpan property(size_t s, size_t l)     { return make(s, l, 125, 211, 252, CODEBLAST_TOKEN_PROPERTY); }
     static constexpr CodeBlastStyleSpan constant(size_t s, size_t l)     { return make(s, l, 245, 158, 11,  CODEBLAST_TOKEN_CONSTANT); }
-    static constexpr CodeBlastStyleSpan operatorTok(size_t s, size_t l)  { return make(s, l, 148, 163, 184, CODEBLAST_TOKEN_OPERATOR); }
-    static constexpr CodeBlastStyleSpan plain(size_t s, size_t l)        { return make(s, l, 230, 237, 247, CODEBLAST_TOKEN_PLAIN); }
+    static constexpr CodeBlastStyleSpan operatorTok(size_t s, size_t l)   { return make(s, l, 148, 163, 184, CODEBLAST_TOKEN_OPERATOR); }
+    static constexpr CodeBlastStyleSpan includeHeader(size_t s, size_t l) { return make(s, l, 125, 211, 252, CODEBLAST_TOKEN_INCLUDE_HEADER); }
+    static constexpr CodeBlastStyleSpan plain(size_t s, size_t l)         { return make(s, l, 230, 237, 247, CODEBLAST_TOKEN_PLAIN); }
 };
 
 enum class SemanticLangFamily : uint8_t {
@@ -274,7 +275,7 @@ inline void highlightSemanticLine(
                     const size_t hdrStart = p++;
                     while (p < n && line[p] != closeCh) ++p;
                     if (p < n && line[p] == closeCh) ++p;
-                    const auto hdrSp = Palette::stringLit(hdrStart, p - hdrStart);
+                    const auto hdrSp = Palette::includeHeader(hdrStart, p - hdrStart);
                     emit(&hdrSp, userData);
                 }
                 if (p < n) {

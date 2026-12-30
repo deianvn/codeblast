@@ -7,19 +7,22 @@
 #include "CompletionEngine.hpp"
 #include "FixPromptBuilder.hpp"
 #include "GitViews.hpp"
+#include "LiveChangesView.hpp"
 #include "NativeMenuBar.hpp"
 #include "PluginManager.hpp"
 #include "ProjectModel.hpp"
 #include "RemoteHostBridge.hpp"
+#include "ThemeEditorView.hpp"
 
 #include "kitstate/JobLauncher.hpp"
 #include "kitui/CodeEditor.hpp"
 #include "kitui/DockLayout.hpp"
-#include "kitui/TerminalView.hpp"
 #include "kitui/Theme.hpp"
 #include "kitui/Tooltip.hpp"
 #include "kitui/TreeView.hpp"
 #include "kitui/Widgets.hpp"
+
+#include <kitterm/ui/TerminalView.hpp>
 
 #include <kitfs/FileSystem.hpp>
 #include <kitfs/ui/BrowserView.hpp>
@@ -38,7 +41,9 @@ namespace codeblast {
 enum class TabKind : std::uint8_t {
     Code = 0,
     Diff,
-    GitHistory
+    GitHistory,
+    ThemeEditor,
+    LiveChanges
 };
 
 struct EditorTab {
@@ -49,12 +54,13 @@ struct EditorTab {
     kitui::CodeEditor editor;
     std::unique_ptr<CodeDiffView> diffView;
     std::unique_ptr<GitHistoryView> historyView;
+    std::unique_ptr<ThemeEditorView> themeEditor;
 };
 
 struct TerminalTab {
     std::string id;
     std::string title;
-    kitui::TerminalView view;
+    kitterm::ui::TerminalView view;
 };
 
 enum class MainViewMode : std::uint8_t {
@@ -71,6 +77,9 @@ struct AppearanceSettings {
     float leftPanelWidth { 360.0f };
     float rightPanelWidth { 380.0f };
     float bottomPanelHeight { 340.0f };
+    float movieLinesPerSec { 5.0f };
+    float movieMinFileSec { 2.0f };
+    bool movieAnimateEdits { true };
 };
 
 // AI-first IDE workspace powered by kitstate + kitui + kit2d.
@@ -93,11 +102,26 @@ public:
     void setMainViewMode(MainViewMode mode) noexcept { mainViewMode_ = mode; }
     MainViewMode mainViewMode() const noexcept { return mainViewMode_; }
 
+    // Session persistence (last opened workspace + per-workspace open tabs, cursors, view mode)
+    static std::optional<std::filesystem::path> loadLastWorkspacePath();
+    bool saveSession(const std::filesystem::path& path) const;
+    bool loadSession(const std::filesystem::path& path);
+    void saveCurrentWorkspaceSession() const;
+    void restoreCurrentWorkspaceSession();
+
     void handleFrame(const kit2d::EventFrame& frame, int logicalW, int logicalH);
     void render(kit2d::Graphics& g, int logicalW, int logicalH);
     kit2d::SystemCursor desiredCursor() const noexcept {
         if (openModalOpen_ || settingsModalOpen_ || fixPromptModalOpen_ || remoteModalOpen_ || aiStatusModalOpen_ || contextMenuOpen_ || fileContextMenuOpen_ || createModalOpen_ || !openMenuId_.empty()) {
             return kit2d::SystemCursor::Default;
+        }
+        if (liveChanges_ && mainViewMode_ == MainViewMode::Code && activeTabIndex_ < tabs_.size()) {
+            const auto& tab = tabs_[activeTabIndex_];
+            if (tab && tab->kind == TabKind::LiveChanges) {
+                if (const auto c = liveChanges_->desiredCursor(); c != kit2d::SystemCursor::Default) {
+                    return c;
+                }
+            }
         }
         return dock_.desiredCursor();
     }
@@ -135,7 +159,7 @@ public:
     const kitui::Theme& theme() const noexcept { return theme_; }
 
     kitui::DockLayout& dock() noexcept { return dock_; }
-    kitui::TerminalView& terminal() noexcept;
+    kitterm::ui::TerminalView& terminal() noexcept;
     std::size_t newTerminalTab(const std::string& customTitle = "");
     void closeTerminalTab(std::size_t index);
     std::size_t terminalTabCount() const noexcept { return terminalTabs_.size(); }
@@ -187,8 +211,11 @@ private:
     bool handleCreateModal(const kit2d::EventFrame& frame);
     void runGitActionForPath(const std::string& gitAction, const std::filesystem::path& targetPath);
     void openDiffTab(const std::string& tabId, const std::string& tabTitle, const std::string& headerTitle, const std::string& subtitle, std::string_view unifiedDiff);
+    void openLiveChangesTab();
     void openGitHistoryTab(const std::filesystem::path& targetPath, const std::filesystem::path& repoDir, std::string_view formattedLog);
     void openCommitDiff(const GitHistoryView& history, const GitCommitEntry& commit);
+    void openThemeEditorTab();
+    void applyCustomTheme(const CustomThemeDocument& doc);
     void renderFixPromptModal(kit2d::Graphics& g, int logicalW, int logicalH);
     bool handleFixPromptModal(const kit2d::EventFrame& frame);
     void renderRemoteModal(kit2d::Graphics& g, int logicalW, int logicalH);
@@ -202,6 +229,7 @@ private:
     bool handlePanelFrame(const std::string& panelId, kitui::RectF content, const kit2d::EventFrame& frame);
 
     kitui::Theme theme_;
+    std::optional<CustomThemeDocument> activeCustomTheme_;
     AppearanceSettings appearance_;
     kitui::DockLayout dock_;
     ProjectModel project_;
@@ -230,7 +258,9 @@ private:
     std::vector<kitui::RectF> termTabCloseRects_;
     kitui::RectF termNewBtnRect_ {};
     bool terminalFocused_ { true }; // AI-first: AI Terminal ready for input by default
+    bool projectTreeFocused_ { false };
     std::vector<std::unique_ptr<AiAgentView>> aiAgentViews_;
+    std::shared_ptr<LiveChangesView> liveChanges_;
     std::string focusedAiPanelId_;
     std::vector<OutlineSymbol> currentOutline_;
 
@@ -283,8 +313,8 @@ private:
     kitui::RectF openConfirmBtnRect_ {};
     kitui::RectF openCancelBtnRect_ {};
 
-    // Settings modal state (categorized: Appearance, Hotkeys)
-    enum class SettingsCategory : std::uint8_t { Appearance = 0, Hotkeys };
+    // Settings modal state (categorized: Appearance, Live Movie, Hotkeys)
+    enum class SettingsCategory : std::uint8_t { Appearance = 0, LiveMovie, Hotkeys };
     struct SettingsActionRect {
         std::string id;
         kitui::RectF rect {};
@@ -299,6 +329,7 @@ private:
     std::vector<SettingsActionRect> settingsCategoryRects_;
     std::vector<SettingsActionRect> settingsActionRects_;
     kitui::SmoothScroll settingsHotkeysScrollY_;
+    kitui::RectF liveChangesBtnRect_ {};
     kitui::RectF statusRemoteBtnRect_ {};
     kitui::RectF viewToggleBtnRect_ {};
     std::vector<SettingsActionRect> openMenuItemRects_;

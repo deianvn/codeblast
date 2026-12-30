@@ -52,6 +52,8 @@ int main(int argc, char** argv) {
         } else if (std::filesystem::is_directory(arg)) {
             workspace = arg;
         }
+    } else if (const auto lastWs = codeblast::IdeApp::loadLastWorkspacePath(); lastWs.has_value()) {
+        workspace = *lastWs;
     }
 
     kit2d::Kit kit(kit2d::Flags::INIT_VIDEO);
@@ -76,6 +78,8 @@ int main(int argc, char** argv) {
     if (!initialFile.empty()) {
         app.openFile(initialFile);
         app.setMainViewMode(codeblast::MainViewMode::Code);
+    } else {
+        app.restoreCurrentWorkspaceSession();
     }
 
     while (true) {

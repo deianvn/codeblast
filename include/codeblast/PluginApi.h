@@ -27,8 +27,9 @@ typedef enum CodeBlastTokenKind {
     CODEBLAST_TOKEN_PREPROCESSOR = 8,
     CODEBLAST_TOKEN_NAMESPACE    = 9,  // qualified symbols like std::cout, System.out
     CODEBLAST_TOKEN_PROPERTY     = 10, // member/field access (obj.field, ptr->member, field_)
-    CODEBLAST_TOKEN_CONSTANT     = 11, // UPPER_CASE or kCamelCase constants
-    CODEBLAST_TOKEN_OPERATOR     = 12
+    CODEBLAST_TOKEN_CONSTANT       = 11, // UPPER_CASE or kCamelCase constants
+    CODEBLAST_TOKEN_OPERATOR       = 12,
+    CODEBLAST_TOKEN_INCLUDE_HEADER = 13  // #include <vector> / "header.hpp"
 } CodeBlastTokenKind;
 
 typedef struct CodeBlastStyleSpan {

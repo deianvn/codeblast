@@ -38,6 +38,12 @@ struct DiffLine {
 class CodeDiffView {
 public:
     void setDiff(std::string title, std::string subtitle, std::string_view unifiedDiff);
+    void setMovieAnimation(bool active, float elapsedSec, float linesPerSec) noexcept;
+    float estimateMovieDuration(float linesPerSec, float minFileSec) const noexcept;
+    bool isNewFileDiff() const noexcept { return isNewFileDiff_; }
+    bool consumeUserScrolled() noexcept;
+    void jumpToNextHunk() noexcept;
+    void jumpToPrevHunk() noexcept;
 
     void handleFrame(kitui::RectF area, const kit2d::EventFrame& frame);
     void render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::RectF area);
@@ -49,11 +55,30 @@ public:
     std::size_t removedCount() const noexcept { return removedCount_; }
 
 private:
+    struct DiffChangeGroup {
+        std::size_t startIdx { 0 };
+        std::size_t endIdx { 0 };
+        std::size_t removedCount { 0 };
+        std::size_t addedCount { 0 };
+        float weightedAdded { 0.0f };
+    };
+
+    float effectiveLpsForFile(float baseLps) const noexcept;
+
     std::string title_ { "Diff" };
     std::string subtitle_;
     std::vector<DiffLine> lines_;
+    std::vector<DiffChangeGroup> changeGroups_;
+    float totalWeightedAdded_ { 0.0f };
+    bool isNewFileDiff_ { false };
     std::size_t addedCount_ { 0 };
     std::size_t removedCount_ { 0 };
+
+    bool movieAnimActive_ { false };
+    float movieAnimElapsed_ { 0.0f };
+    float movieAnimLps_ { 5.0f };
+    bool userScrolled_ { false };
+    float lastRowH_ { 19.0f };
 
     kitui::SmoothScroll scrollY_;
     kitui::RectF bodyRect_ {};

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "codeblast/PluginApi.h"
-#include "kitui/TerminalView.hpp"
+#include <kitterm/ui/TerminalView.hpp>
 #include "kitui/Theme.hpp"
 #include "kitui/Types.hpp"
 #include "kitui/Widgets.hpp"
@@ -34,8 +34,8 @@ struct AiUsageSnapshot {
 };
 
 // Plugin-driven preconfigured AI Agent Terminal view:
-// automatically starts a dedicated PTY running the agent CLI (`agy`, `codex`, etc.)
-// inside the active workspace, paired with a compact Usage & Credits strip.
+// automatically starts a dedicated PTY running the agent CLI (`agy`, `codex`, `copilot`, `claude`)
+// inside the active workspace.
 class AiAgentView {
 public:
     AiAgentView(const CodeBlastAiAgentPlugin& plugin, std::filesystem::path workspaceRoot);
@@ -51,6 +51,7 @@ public:
     std::string panelId() const { return "panel/ai/" + agentId_; }
     bool isCliAvailable() const noexcept { return cliAvailable_; }
     bool isRunning() const noexcept { return ptyTerminal_.isRunning(); }
+    bool isBusy() const noexcept { return ptyTerminal_.isBusy(); }
 
     void setWorkspaceRoot(const std::filesystem::path& root);
     void ensureStarted();
@@ -65,7 +66,7 @@ public:
     std::string compactUsageLabel() const;
     std::string lastTerminalLine() const;
     kit2d::Color accentColor() const noexcept { return accentColor_; }
-    kitui::TerminalView& terminal() noexcept { return ptyTerminal_; }
+    kitterm::ui::TerminalView& terminal() noexcept { return ptyTerminal_; }
 
     bool handleHeaderControls(kitui::RectF headerRect, kitui::RectF layoutBtnRect, const kit2d::EventFrame& frame);
     void renderHeaderControls(kit2d::Graphics& g, const kitui::Theme& theme, kitui::RectF headerRect, kitui::RectF layoutBtnRect);
@@ -88,7 +89,7 @@ private:
 
     mutable std::mutex mutex_;
     AiUsageSnapshot usage_;
-    kitui::TerminalView ptyTerminal_;
+    kitterm::ui::TerminalView ptyTerminal_;
 
     // Cached interactive rects
     kitui::RectF installBtnRect_ {};

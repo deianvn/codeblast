@@ -177,7 +177,10 @@ void AiAgentView::sendPrompt(const std::string& prompt) {
 }
 
 bool AiAgentView::handleHeaderControls(kitui::RectF headerRect, kitui::RectF layoutBtnRect, const kit2d::EventFrame& frame) {
+    usageRefreshBtnRect_ = {};
+    installBtnRect_ = {};
     if (cliAvailable_) return false;
+
     const float btnH = layoutBtnRect.h > 0.0f ? layoutBtnRect.h : std::max(18.0f, headerRect.h - 8.0f);
     const float btnY = layoutBtnRect.h > 0.0f ? layoutBtnRect.y : (headerRect.y + 4.0f);
     usageRefreshBtnRect_ = { layoutBtnRect.x - 66.0f - 6.0f, btnY, 66.0f, btnH };
@@ -213,6 +216,7 @@ void AiAgentView::renderHeaderControls(kit2d::Graphics& g, const kitui::Theme& t
 
     const float btnH = layoutBtnRect.h > 0.0f ? layoutBtnRect.h : std::max(18.0f, headerRect.h - 8.0f);
     const float btnY = layoutBtnRect.h > 0.0f ? layoutBtnRect.y : (headerRect.y + 4.0f);
+
     usageRefreshBtnRect_ = { layoutBtnRect.x - 66.0f - 6.0f, btnY, 66.0f, btnH };
     kitui::draw::drawButton(g, theme, usageRefreshBtnRect_, "Refresh", kitui::ButtonVariant::Secondary, false, true);
 

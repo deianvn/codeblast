@@ -185,7 +185,10 @@ std::optional<ArchAction> ArchitectureView::handleFrame(kitui::RectF viewport, c
 
     for (const auto& ptrInput : frame.pointerEvents) {
         const auto* ptr = std::get_if<kit2d::PointerEvent>(&ptrInput);
-        if (!ptr || !viewport.contains(ptr->x, ptr->y)) continue;
+        if (!ptr) continue;
+        mouseX_ = ptr->x;
+        mouseY_ = ptr->y;
+        if (!viewport.contains(ptr->x, ptr->y)) continue;
 
         if (!depDialogId_.empty()) {
             if (ptr->leftClick) {
@@ -335,7 +338,7 @@ void ArchitectureView::renderTopBar(kit2d::Graphics& g, const kitui::Theme& them
     setColor(g, theme.border);
     g.fillRect(kitui::draw::toIntRect({ bar.x, bar.bottom() - 1.0f, bar.w, 1.0f }));
 
-    float x = bar.x;
+    float x = bar.x + 14.0f;
     const float y = bar.y + 5.0f;
     const float bh = bar.h - 10.0f;
 
@@ -346,6 +349,46 @@ void ArchitectureView::renderTopBar(kit2d::Graphics& g, const kitui::Theme& them
     } else {
         backBtnRect_ = {};
     }
+
+    float rx = bar.right() - 10.0f - topBarRightInset_;
+    auto placeRight = [&](float w) -> kitui::RectF {
+        rx -= w;
+        kitui::RectF r { rx, y, w, bh };
+        rx -= 6.0f;
+        return r;
+    };
+
+    auto drawArchIconBtn = [&](kitui::RectF r, kitui::IconId icon, bool active, bool dangerStyle) {
+        const bool hovered = r.contains(mouseX_, mouseY_);
+        const kit2d::Color fill = active
+            ? (dangerStyle ? kit2d::Color { theme.danger.r, theme.danger.g, theme.danger.b, 55 } : theme.surfaceSelected)
+            : (hovered ? theme.surfaceElevated : theme.badgeBg);
+        setColor(g, fill);
+        g.fillRect(kitui::draw::toIntRect(r));
+        kitui::draw::drawRipple(g, theme, r);
+        setColor(g, active ? (dangerStyle ? theme.danger : theme.focusRing) : (hovered ? theme.focusRing : theme.border));
+        g.drawRect(kitui::draw::toIntRect(r));
+        const float icoSz = 16.0f;
+        const kit2d::Color icoCol = active
+            ? (dangerStyle ? theme.danger : theme.accent)
+            : (dangerStyle ? kit2d::Color { theme.danger.r, theme.danger.g, theme.danger.b, 210 } : theme.textPrimary);
+        kitui::IconAtlas::instance().draw(
+            g, icon,
+            r.x + (r.w - icoSz) * 0.5f,
+            r.y + (r.h - icoSz) * 0.5f,
+            icoSz, icoCol
+        );
+    };
+
+    refreshBtnRect_ = placeRight(30.0f);
+    filterHotRect_  = placeRight(30.0f);
+    filterDiffRect_ = placeRight(30.0f);
+    filterAllRect_  = placeRight(30.0f);
+
+    drawArchIconBtn(refreshBtnRect_, kitui::IconId::ToolbarRefresh, false, false);
+    drawArchIconBtn(filterHotRect_,  kitui::IconId::ToolbarHotspots, filterMode_ == ArchFilterMode::HotspotsOnly, true);
+    drawArchIconBtn(filterDiffRect_, kitui::IconId::ToolbarDiff,     filterMode_ == ArchFilterMode::DiffOnly, false);
+    drawArchIconBtn(filterAllRect_,  kitui::IconId::ToolbarAll,      filterMode_ == ArchFilterMode::All, false);
 
     std::string breadcrumb = graph_.appName.empty() ? "Workspace" : graph_.appName;
     if (zoomLevel_ == ArchZoomLevel::AppOverview) {
@@ -367,28 +410,8 @@ void ArchitectureView::renderTopBar(kit2d::Graphics& g, const kitui::Theme& them
     }
     auto& tr = kitui::TextRenderer::instance();
     const float crumbPx = tr.uiFontPx();
-    tr.drawTextFitted(g, breadcrumb, x, bar.y + (bar.h - tr.lineHeight(crumbPx)) * 0.5f, 440.0f, crumbPx, theme.textPrimary);
-
-    float rx = bar.right() - 10.0f - topBarRightInset_;
-    auto placeRight = [&](float w) -> kitui::RectF {
-        rx -= w;
-        kitui::RectF r { rx, y, w, bh };
-        rx -= 6.0f;
-        return r;
-    };
-
-    refreshBtnRect_ = placeRight(72.0f);
-    kitui::draw::drawButton(g, theme, refreshBtnRect_, "Refresh", kitui::ButtonVariant::Primary, false, true);
-
-    filterHotRect_ = placeRight(78.0f);
-    filterDiffRect_ = placeRight(72.0f);
-    filterAllRect_ = placeRight(48.0f);
-    kitui::draw::drawButton(g, theme, filterHotRect_, "Hotspots",
-        filterMode_ == ArchFilterMode::HotspotsOnly ? kitui::ButtonVariant::Danger : kitui::ButtonVariant::Secondary, false, true);
-    kitui::draw::drawButton(g, theme, filterDiffRect_, "Git Diff",
-        filterMode_ == ArchFilterMode::DiffOnly ? kitui::ButtonVariant::Primary : kitui::ButtonVariant::Secondary, false, true);
-    kitui::draw::drawButton(g, theme, filterAllRect_, "All",
-        filterMode_ == ArchFilterMode::All ? kitui::ButtonVariant::Primary : kitui::ButtonVariant::Secondary, false, true);
+    const float maxCrumbW = std::max(40.0f, rx - x - 10.0f);
+    tr.drawTextFitted(g, breadcrumb, x, bar.y + (bar.h - tr.lineHeight(crumbPx)) * 0.5f, maxCrumbW, crumbPx, theme.textPrimary);
 }
 
 void ArchitectureView::renderWorkspaceOverview(kit2d::Graphics& g, const kitui::Theme& theme, kitui::RectF area) {
@@ -1033,12 +1056,11 @@ void ArchitectureView::render(kit2d::Graphics& g, const kitui::Theme& theme, kit
     }
     renderInsightsStrip(g, theme, insightsRect);
 
-    // Frame the dark workspace canvas cleanly on left, right, and bottom starting right at
-    // topBar.bottom() - 1 so it meets the top divider without intersecting any outer rails/bars.
+    // Frame the dark workspace canvas cleanly on right and bottom starting at topBar.bottom() - 1
+    // (the left edge connects seamlessly into the docked Left panel splitter).
     const float frameTop = topBar.bottom() - 1.0f;
     const float frameH = std::max(0.0f, viewport.bottom() - frameTop);
     setColor(g, theme.border);
-    g.fillRect(kitui::draw::toIntRect({ viewport.x, frameTop, 1.0f, frameH }));
     g.fillRect(kitui::draw::toIntRect({ viewport.right() - 1.0f, frameTop, 1.0f, frameH }));
     g.fillRect(kitui::draw::toIntRect({ viewport.x, viewport.bottom() - 1.0f, viewport.w, 1.0f }));
 

@@ -67,6 +67,10 @@ public:
     void setCanReturnToWorkspace(bool canReturn) noexcept { canReturnToWorkspace_ = canReturn; }
     bool canReturnToWorkspace() const noexcept { return canReturnToWorkspace_; }
     void setTopBarRightInset(float px) noexcept { topBarRightInset_ = px < 0.0f ? 0.0f : px; }
+    kitui::RectF filterAllRect() const noexcept { return filterAllRect_; }
+    kitui::RectF filterDiffRect() const noexcept { return filterDiffRect_; }
+    kitui::RectF filterHotRect() const noexcept { return filterHotRect_; }
+    kitui::RectF refreshBtnRect() const noexcept { return refreshBtnRect_; }
 
     std::optional<ArchAction> handleFrame(kitui::RectF viewport, const kit2d::EventFrame& frame);
     void render(kit2d::Graphics& g, const kitui::Theme& theme, kitui::RectF viewport);
@@ -109,6 +113,8 @@ private:
 
     kitui::SmoothScroll scrollY_;
     float maxScrollY_ { 0.0f };
+    float mouseX_ { -1000.0f };
+    float mouseY_ { -1000.0f };
 
     // Hit-test geometry
     kitui::RectF backBtnRect_ {};

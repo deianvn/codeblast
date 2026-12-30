@@ -67,6 +67,17 @@ if(NOT TARGET KitFS::ui)
     endif()
 endif()
 
+if(NOT TARGET KitTerm::ui)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../kitterm/CMakeLists.txt")
+        set(KITTERM_BUILD_UI ON CACHE BOOL "" FORCE)
+        set(KITTERM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(KITTERM_INSTALL OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../kitterm" "${CMAKE_CURRENT_BINARY_DIR}/kitterm-build" EXCLUDE_FROM_ALL)
+    else()
+        find_package(KitTerm 0.1 CONFIG REQUIRED)
+    endif()
+endif()
+
 add_library(codeblast_core STATIC
     src/AiAgentView.cpp
     src/ArchitectureModel.cpp
@@ -76,9 +87,11 @@ add_library(codeblast_core STATIC
     src/FixPromptBuilder.cpp
     src/GitViews.cpp
     src/LanguageAnalyzer.cpp
+    src/LiveChangesView.cpp
     src/PluginManager.cpp
     src/ProjectModel.cpp
     src/RemoteHostBridge.cpp
+    src/ThemeEditorView.cpp
     src/IdeApp.cpp
 )
 if(APPLE)
@@ -94,7 +107,7 @@ target_include_directories(codeblast_core PUBLIC
 target_compile_definitions(codeblast_core PRIVATE
     CODEBLAST_DEFAULT_PLUGINS_DIR="${CMAKE_BINARY_DIR}/plugins"
 )
-target_link_libraries(codeblast_core PUBLIC KitUI::core KitState::core KitRemote::core KitFS::ui Kit2D::scene)
+target_link_libraries(codeblast_core PUBLIC KitUI::core KitTerm::ui KitState::core KitRemote::core KitFS::ui Kit2D::scene)
 if(UNIX AND NOT APPLE)
     target_link_libraries(codeblast_core PRIVATE dl)
 endif()

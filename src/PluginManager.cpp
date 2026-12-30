@@ -152,7 +152,8 @@ kit2d::Color resolveTokenColor(const CodeBlastStyleSpan& s, const kitui::SyntaxP
     case CODEBLAST_TOKEN_NAMESPACE:    return pal.namespaceSym;
     case CODEBLAST_TOKEN_PROPERTY:     return pal.property;
     case CODEBLAST_TOKEN_CONSTANT:     return pal.constant;
-    case CODEBLAST_TOKEN_OPERATOR:     return pal.operatorTok;
+    case CODEBLAST_TOKEN_OPERATOR:       return pal.operatorTok;
+    case CODEBLAST_TOKEN_INCLUDE_HEADER: return pal.includeHeader;
     case CODEBLAST_TOKEN_CUSTOM:
     default:                           return kit2d::Color { s.r, s.g, s.b, s.a };
     }

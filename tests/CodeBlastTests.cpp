@@ -141,10 +141,13 @@ void testIdeAppHeadlessWorkflow() {
     const std::filesystem::path ws = "/Users/A1AC6BC/Projects/misc/codeblast";
     IdeApp app(ws);
 
-    // Starts clean with no scratch tab and 5 attachable panels across Left, Bottom, Right
+    // Starts clean with no scratch tab, docked Left Files panel open, and Bottom/Right overlays closed
     REQUIRE(app.activeTab() == nullptr);
-    REQUIRE(app.dock().isOverlayMode());
-    REQUIRE(!app.dock().hasAnyOpenPanel());
+    REQUIRE(!app.dock().isSideOverlay(kitui::DockSide::Left));
+    REQUIRE(app.dock().isSideOverlay(kitui::DockSide::Right));
+    REQUIRE(app.dock().isSideOverlay(kitui::DockSide::Bottom));
+    REQUIRE(app.dock().isSideOpen(kitui::DockSide::Left));
+    REQUIRE(!app.dock().hasAnyOpenOverlayPanel());
     REQUIRE(app.dock().panelSide("panel/project") == kitui::DockSide::Left);
     REQUIRE(app.dock().panelSide("panel/terminal") == kitui::DockSide::Bottom);
     REQUIRE(app.dock().panelSide("panel/output") == kitui::DockSide::Bottom);
@@ -489,25 +492,40 @@ void testDiagnosticsPluginAndFixPrompt() {
     app.closeTerminalTab(1);
     REQUIRE(app.terminalTabCount() == 1);
 
-    // Verify temporary overlay panels float over centerArea and auto-hide on center click
-    REQUIRE(app.dock().isOverlayMode());
+    // Verify Left panel is docked side-by-side while Bottom and Right remain temporary overlays
+    REQUIRE(!app.dock().isSideOverlay(kitui::DockSide::Left));
+    REQUIRE(app.dock().isSideOverlay(kitui::DockSide::Right));
+    REQUIRE(app.dock().isSideOverlay(kitui::DockSide::Bottom));
     app.dock().closeAllPanels();
     REQUIRE(!app.dock().hasAnyOpenPanel());
     const float fullCenterW = app.dock().compute({ 0.0f, 0.0f, 1440.0f, 900.0f }).centerArea.w;
-    app.dock().openPanel("panel/project");
-    const auto& gOpen = app.dock().compute({ 0.0f, 0.0f, 1440.0f, 900.0f });
-    REQUIRE(gOpen.left.open);
-    REQUIRE(std::fabs(gOpen.centerArea.w - fullCenterW) < 1.0f); // centerArea never shrinks!
-    REQUIRE(std::fabs(gOpen.left.panelRect.y - (gOpen.centerArea.y + 33.0f + 14.0f)) < 1.0f); // 14px top floating margin below header
-    REQUIRE(std::fabs(gOpen.left.panelRect.h - (gOpen.centerArea.h - 33.0f - 28.0f)) < 1.0f); // 14px top + 14px bottom floating margin
 
-    // Clicking on the center area outside the overlay auto-hides it
+    // Opening Left panel docks it next to centerArea (takes width from centerArea, full height)
+    app.dock().openPanel("panel/project");
+    const auto& gLeftOpen = app.dock().compute({ 0.0f, 0.0f, 1440.0f, 900.0f });
+    REQUIRE(gLeftOpen.left.open);
+    REQUIRE(gLeftOpen.centerArea.w < fullCenterW - 100.0f);
+    REQUIRE(std::fabs(gLeftOpen.left.panelRect.y - gLeftOpen.centerArea.y) < 1.0f);
+    REQUIRE(std::fabs(gLeftOpen.left.panelRect.h - gLeftOpen.centerArea.h) < 1.0f);
+    const float dockedCenterW = gLeftOpen.centerArea.w;
+
+    // Opening Right panel floats over centerArea without shrinking it, and keeps Left open
+    app.dock().openPanel("panel/cmake");
+    const auto& gRightOpen = app.dock().compute({ 0.0f, 0.0f, 1440.0f, 900.0f });
+    REQUIRE(gRightOpen.left.open);
+    REQUIRE(gRightOpen.right.open);
+    REQUIRE(std::fabs(gRightOpen.centerArea.w - dockedCenterW) < 1.0f);
+    REQUIRE(std::fabs(gRightOpen.right.panelRect.y - (gRightOpen.centerArea.y + 33.0f + 14.0f)) < 1.0f);
+    REQUIRE(std::fabs(gRightOpen.right.panelRect.h - (gRightOpen.centerArea.h - 33.0f - 28.0f)) < 1.0f);
+
+    // Clicking on the center area outside the Right overlay auto-hides Right, but keeps docked Left open
     kit2d::EventFrame clickCenter;
     clickCenter.pointerEvents.emplace_back(kit2d::PointerEvent {
-        gOpen.centerArea.right() - 40.0f, gOpen.centerArea.centerY(), true, false, 0, 0.0f, false
+        gRightOpen.centerArea.x + 60.0f, gRightOpen.centerArea.centerY(), true, false, 0, 0.0f, false
     });
     app.handleFrame(clickCenter, 1440, 900);
-    REQUIRE(!app.dock().hasAnyOpenPanel());
+    REQUIRE(!app.dock().hasAnyOpenOverlayPanel());
+    REQUIRE(app.dock().isSideOpen(kitui::DockSide::Left));
 
     std::filesystem::remove_all(tmpDir);
 }
@@ -999,7 +1017,7 @@ void testSemanticHighlightingAndThemePalettes() {
     for (const auto& sp : incSpans) {
         const std::string_view tok = std::string_view(incBuf[0]).substr(sp.startCol, sp.length);
         if (tok == "#include" && colorEq(sp.foreground, darkTheme.syntax.preprocessor)) foundIncDir = true;
-        if (tok == "<iostream>" && colorEq(sp.foreground, darkTheme.syntax.stringLit)) foundIncHdr = true;
+        if (tok == "<iostream>" && colorEq(sp.foreground, darkTheme.syntax.includeHeader)) foundIncHdr = true;
     }
     REQUIRE(foundIncDir);
     REQUIRE(foundIncHdr);
@@ -1066,6 +1084,67 @@ void testAutoIncludeCompletionChoices() {
     std::filesystem::remove_all(tmpRoot);
 }
 
+void testSessionSaveAndRestore() {
+    const std::filesystem::path tmpDir = "/tmp/codeblast_session_test";
+    std::filesystem::remove_all(tmpDir);
+    std::filesystem::create_directories(tmpDir / "src");
+    const auto f1 = tmpDir / "src" / "Alpha.cpp";
+    const auto f2 = tmpDir / "src" / "Beta.hpp";
+    {
+        std::ofstream(f1) << "// Alpha\nint a = 1;\nint b = 2;\n";
+        std::ofstream(f2) << "#pragma once\nstruct Beta {\n    int x = 42;\n};\n";
+    }
+    const auto sessionFile = tmpDir / "session.cfg";
+
+    {
+        IdeApp app(tmpDir);
+        REQUIRE(app.openFile(f1));
+        REQUIRE(app.openFile(f2));
+        REQUIRE(app.activeTab() != nullptr);
+        app.activeTab()->editor.setCursor({ 2, 8 });
+        app.setMainViewMode(MainViewMode::Code);
+        REQUIRE(app.saveSession(sessionFile));
+    }
+
+    {
+        IdeApp app2(tmpDir);
+        REQUIRE(app2.tabs().empty());
+        REQUIRE(app2.loadSession(sessionFile));
+        REQUIRE(app2.tabs().size() == 2);
+        REQUIRE(app2.activeTab() != nullptr);
+        REQUIRE(app2.activeTab()->title == "Beta.hpp");
+        REQUIRE(app2.activeTab()->editor.cursor().line == 2);
+        REQUIRE(app2.activeTab()->editor.cursor().col == 8);
+        REQUIRE(app2.mainViewMode() == MainViewMode::Code);
+    }
+
+    std::filesystem::remove_all(tmpDir);
+}
+
+void testCustomThemeSaveAndLoad() {
+    auto doc = CustomThemeDocument::fromPreset(kitui::ThemePreset::Carbon, "Neon Zero One");
+    doc.isLight = false;
+    doc.ideTheme.panelBorder = { 42, 210, 195, 255 };
+    doc.ensureLanguagePalette("cpp").keyword = { 255, 110, 90, 255 };
+    doc.ensureLanguagePalette("python").function = { 120, 200, 255, 255 };
+    doc.ensureLanguagePalette("java").type = { 90, 230, 150, 255 };
+
+    const std::filesystem::path tmpFile = "/tmp/codeblast_custom_theme_test.cbtheme";
+    std::filesystem::remove(tmpFile);
+    REQUIRE(doc.saveToFile(tmpFile));
+
+    const auto loaded = CustomThemeDocument::loadFromFile(tmpFile);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->name == "Neon Zero One");
+    REQUIRE(!loaded->isLight);
+    REQUIRE(loaded->ideTheme.panelBorder.r == 42 && loaded->ideTheme.panelBorder.g == 210 && loaded->ideTheme.panelBorder.b == 195);
+    REQUIRE(loaded->languagePalettes.size() == 3);
+    REQUIRE(loaded->paletteForLanguage("cpp").keyword.r == 255 && loaded->paletteForLanguage("cpp").keyword.g == 110);
+    REQUIRE(loaded->paletteForLanguage("python").function.r == 120 && loaded->paletteForLanguage("python").function.b == 255);
+    REQUIRE(loaded->paletteForLanguage("java").type.g == 230);
+    std::filesystem::remove(tmpFile);
+}
+
 int main() {
     testCompletionOutlineAndDiagnostics();
     testCMakeModelParsingAndTree();
@@ -1082,6 +1161,8 @@ int main() {
     testCodeDiffAndGitHistoryViews();
     testSemanticHighlightingAndThemePalettes();
     testAutoIncludeCompletionChoices();
+    testSessionSaveAndRestore();
+    testCustomThemeSaveAndLoad();
     testAiAgentPluginsAndViews();
     testKitRemotePhoneBridgeEndToEnd();
     testIdeAppHeadlessWorkflow();

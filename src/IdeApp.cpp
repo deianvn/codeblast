@@ -2,6 +2,7 @@
 
 #include "LanguageAnalyzer.hpp"
 
+#include "kitui/IconAtlas.hpp"
 #include "kitui/LanguageRegistry.hpp"
 #include "kitui/TextRenderer.hpp"
 #include <kit2d/core/BitmapFont.hpp>
@@ -123,15 +124,17 @@ IdeApp::IdeApp(const std::filesystem::path& workspaceRoot)
     dock_.registerPanel({ "panel/outline", "Outline", "SYM", kitui::DockSide::Right });
     dock_.setTopBarHeight(26.0f);  // 26px in-window menu bar (0px on macOS when native menu bar is active)
     dock_.setStatusBarHeight(0.0f); // No bottom status bar; full height for workspace and bottom rail
+    dock_.setPanelHeaderHeight(34.0f); // Match 34px Architecture/Code top bar for seamless horizontal alignment
     dock_.setSideHeaderInset(33.0f); // Start below the 34px workspace tab/top bar
     dock_.setOverlayPanelMargin(14.0f); // Floating top/bottom margin on side panels & left/right margin on bottom panels
     dock_.setPanelElevation(0.0f); // No drop shadow behind floating panels
-    dock_.setOverlayMode(true);    // Panels are temporary overlays floating over Code/Arch
+    dock_.setOverlayMode(true);    // Bottom & Right panels remain temporary overlays over Code/Arch
+    dock_.setSideOverlay(kitui::DockSide::Left, false); // Left panel is docked side-by-side
     dock_.setLeftWidth(appearance_.leftPanelWidth);
     dock_.setRightWidth(appearance_.rightPanelWidth);
     dock_.setBottomHeight(appearance_.bottomPanelHeight);
-    dock_.closeAllPanels();        // Start clean with full-bleed Architecture/Code view
-    archView_.setTopBarRightInset(170.0f); // Reserve top-right slot for Remote + Arch/Code buttons
+    dock_.closeOverlayPanels();    // Keep Left docked panel open; start with Bottom/Right overlays closed
+    archView_.setTopBarRightInset(76.0f); // Reserve top-right slot for Remote + Arch/Code icon buttons
     terminalFocused_ = false;
 
     toolbarButtons_.clear();
@@ -164,6 +167,9 @@ IdeApp::IdeApp(const std::filesystem::path& workspaceRoot)
             { "", "", "", true },
             { "act/theme_dark", "Theme: Dark", "", false },
             { "act/theme_light", "Theme: White (Light)", "", false },
+            { "act/theme_carbon", "Theme: Carbon", "", false },
+            { "", "", "", true },
+            { "act/theme_editor", "Theme Editor...", "", false },
         }},
         { "menu/build", "Build", {}, {
             { "act/build", "Build Project", "", false },
@@ -193,6 +199,28 @@ IdeApp::IdeApp(const std::filesystem::path& workspaceRoot)
 #ifdef CODEBLAST_DEFAULT_PLUGINS_DIR
     plugins_.loadFromDirectory(CODEBLAST_DEFAULT_PLUGINS_DIR);
 #endif
+    // Shared workspace-wide Live Changes + Movie/Replay engine
+    // (synced between AI Terminal split view and full-screen "Live Changes" tab)
+    liveChanges_ = std::make_shared<LiveChangesView>(project_.root());
+    liveChanges_->setOnOpenFile([this](const std::filesystem::path& filePath) {
+        if (openFile(filePath)) {
+            mainViewMode_ = MainViewMode::Code;
+            terminalFocused_ = false;
+            focusedAiPanelId_.clear();
+        }
+    });
+    liveChanges_->setOnOpenDiff([this](const std::string& fileKey, const std::string& title, const std::string& subtitle, const std::string& unifiedDiff) {
+        const std::string shortName = std::filesystem::path(title).filename().string();
+        openDiffTab("livediff:" + fileKey, "Diff: " + shortName, title, subtitle, unifiedDiff);
+        terminalFocused_ = false;
+        focusedAiPanelId_.clear();
+    });
+    liveChanges_->setMovieConfig(
+        appearance_.movieLinesPerSec,
+        appearance_.movieMinFileSec,
+        appearance_.movieAnimateEdits
+    );
+
     // Auto-register a dockable AI Agent View for every loaded AI Agent plugin (Antigravity, Codex, etc.)
     std::size_t toolInsertIdx = 0;
     for (const auto* agentPlugin : plugins_.aiAgentPlugins()) {
@@ -268,6 +296,7 @@ IdeApp::IdeApp(const std::filesystem::path& workspaceRoot)
 }
 
 IdeApp::~IdeApp() {
+    saveCurrentWorkspaceSession();
     remoteBridge_.stop();
     for (auto& tt : terminalTabs_) {
         tt->view.stop();
@@ -275,7 +304,7 @@ IdeApp::~IdeApp() {
     buildJobs_.cancelAll();
 }
 
-kitui::TerminalView& IdeApp::terminal() noexcept {
+kitterm::ui::TerminalView& IdeApp::terminal() noexcept {
     if (terminalTabs_.empty()) {
         newTerminalTab("Terminal 1");
     }
@@ -314,13 +343,16 @@ void IdeApp::setActiveTerminalIndex(std::size_t index) noexcept {
 }
 
 void IdeApp::wireEditorCompletion(kitui::CodeEditor& editor) {
-    // 1. Plugin-driven buffer-aware semantic syntax styling mapped to the active theme palette
+    // 1. Plugin-driven buffer-aware semantic syntax styling mapped to the active theme palette (with per-language overrides)
     editor.setStyleProvider([this, &editor](std::size_t lineIdx, std::string_view line) {
         if (const auto* langPlugin = plugins_.findLanguagePluginById(editor.languageId())) {
+            const kitui::SyntaxPalette& pal = activeCustomTheme_.has_value()
+                ? activeCustomTheme_->paletteForLanguage(editor.languageId())
+                : theme_.syntax;
             if (lineIdx < editor.lines().size()) {
-                return plugins_.highlightLineInContext(*langPlugin, editor.lines(), lineIdx, theme_.syntax);
+                return plugins_.highlightLineInContext(*langPlugin, editor.lines(), lineIdx, pal);
             }
-            return plugins_.highlightLine(*langPlugin, line, theme_.syntax);
+            return plugins_.highlightLine(*langPlugin, line, pal);
         }
         return std::vector<kitui::TextStyleSpan> {};
     });
@@ -717,6 +749,9 @@ bool IdeApp::openWorkspace(const std::filesystem::path& workspaceRoot) {
         return false;
     }
 
+    // Save outgoing workspace session before switching projects
+    saveCurrentWorkspaceSession();
+
     closeProjectModal();
     buildJobs_.cancelAll();
     tabs_.clear();
@@ -754,11 +789,16 @@ bool IdeApp::openWorkspace(const std::filesystem::path& workspaceRoot) {
     if (terminalTabs_.empty()) {
         newTerminalTab("Terminal 1");
     }
+    if (liveChanges_) {
+        liveChanges_->setWorkspaceRoot(project_.root());
+    }
     for (auto& av : aiAgentViews_) {
         av->setWorkspaceRoot(project_.root());
     }
     mainViewMode_ = MainViewMode::Architecture;
     terminalFocused_ = false;
+    restoreCurrentWorkspaceSession();
+    saveCurrentWorkspaceSession();
     closeProjectModal();
     statusMessage_ = "Opened project: " + project_.root().filename().string() + "  (analyzing architecture...)";
     return true;
@@ -824,8 +864,7 @@ void IdeApp::openProjectModal() {
         );
         cfg.layout = kitfs::ui::LayoutMode::Phone;
         cfg.mode = kitfs::ui::BrowserMode::SelectDirectory;
-        cfg.flags = kitfs::ui::Flags::LOOK_MODERN | kitfs::ui::Flags::START_AT_HOME;
-        cfg.flags = kitfs::ui::Flags::LOOK_MODERN | kitfs::ui::Flags::START_AT_HOME;
+        cfg.flags = kitfs::ui::Flags::LOOK_MODERN | kitfs::ui::Flags::START_AT_HOME | kitfs::ui::Flags::SMOOTH_SCROLL;
         cfg.title = "Open Project Folder";
         cfg.desktopMouse = true;
         cfg.autoDiscovery = false;
@@ -991,6 +1030,188 @@ std::filesystem::path IdeApp::defaultAppearanceConfigPath() const {
     return {};
 }
 
+namespace {
+
+bool isHeadlessTestSession() noexcept {
+    const char* drv = std::getenv("SDL_VIDEODRIVER");
+    return drv && std::strcmp(drv, "dummy") == 0;
+}
+
+std::filesystem::path configRootDir() {
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return std::filesystem::path(home) / ".config" / "codeblast";
+    }
+    return {};
+}
+
+std::string workspaceHashHex(const std::filesystem::path& root) {
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(root, ec);
+    const std::string key = (ec ? root.lexically_normal() : canon).string();
+    std::uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : key) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    std::ostringstream oss;
+    oss << std::hex << std::setw(16) << std::setfill('0') << h;
+    return oss.str();
+}
+
+} // namespace
+
+std::optional<std::filesystem::path> IdeApp::loadLastWorkspacePath() {
+    if (isHeadlessTestSession()) return std::nullopt;
+    const auto dir = configRootDir();
+    if (dir.empty()) return std::nullopt;
+    std::ifstream in(dir / "last_workspace.cfg");
+    if (!in) return std::nullopt;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("workspace=", 0) == 0) {
+            const std::filesystem::path p(line.substr(10));
+            std::error_code ec;
+            if (!p.empty() && std::filesystem::is_directory(p, ec)) {
+                return p;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+bool IdeApp::saveSession(const std::filesystem::path& path) const {
+    if (path.empty()) return false;
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) return false;
+
+    out << "workspace=" << project_.root().string() << "\n";
+    out << "view_mode=" << (mainViewMode_ == MainViewMode::Code ? "code" : "arch") << "\n";
+    out << "flatten=" << (project_.flattenPackages() ? "1" : "0") << "\n";
+
+    std::size_t savedActiveIdx = 0;
+    std::size_t savedCount = 0;
+    std::vector<std::string> tabLines;
+    for (std::size_t i = 0; i < tabs_.size(); ++i) {
+        const auto& t = tabs_[i];
+        if (!t || t->kind != TabKind::Code || t->filePath.empty()) continue;
+        if (i == activeTabIndex_) savedActiveIdx = savedCount;
+        const auto pos = t->editor.cursor();
+        tabLines.push_back(
+            "tab=" + std::to_string(pos.line) + "|" + std::to_string(pos.col) + "|" + t->filePath.string()
+        );
+        ++savedCount;
+    }
+    out << "active_tab=" << savedActiveIdx << "\n";
+    for (const auto& tl : tabLines) {
+        out << tl << "\n";
+    }
+    return out.good();
+}
+
+bool IdeApp::loadSession(const std::filesystem::path& path) {
+    if (path.empty()) return false;
+    std::ifstream in(path);
+    if (!in) return false;
+
+    struct SavedTab {
+        std::filesystem::path filePath;
+        std::size_t line { 0 };
+        std::size_t col { 0 };
+    };
+    std::vector<SavedTab> savedTabs;
+    std::size_t savedActiveIdx = 0;
+    std::optional<MainViewMode> savedMode;
+    std::optional<bool> savedFlatten;
+
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        const std::string val = line.substr(eq + 1);
+        if (key == "view_mode") {
+            if (val == "code") savedMode = MainViewMode::Code;
+            else if (val == "arch") savedMode = MainViewMode::Architecture;
+        } else if (key == "flatten") {
+            savedFlatten = (val == "1" || val == "true");
+        } else if (key == "active_tab") {
+            try { savedActiveIdx = static_cast<std::size_t>(std::stoull(val)); } catch (...) {}
+        } else if (key == "tab") {
+            const auto p1 = val.find('|');
+            const auto p2 = (p1 != std::string::npos) ? val.find('|', p1 + 1) : std::string::npos;
+            if (p1 != std::string::npos && p2 != std::string::npos) {
+                SavedTab st;
+                try {
+                    st.line = static_cast<std::size_t>(std::stoull(val.substr(0, p1)));
+                    st.col = static_cast<std::size_t>(std::stoull(val.substr(p1 + 1, p2 - p1 - 1)));
+                } catch (...) {}
+                st.filePath = std::filesystem::path(val.substr(p2 + 1));
+                savedTabs.push_back(std::move(st));
+            }
+        }
+    }
+
+    if (savedFlatten.has_value()) {
+        project_.setFlattenPackages(*savedFlatten);
+        refreshProjectTree(/*refreshGit=*/false);
+    }
+
+    std::error_code ec;
+    for (const auto& st : savedTabs) {
+        if (st.filePath.empty() || !std::filesystem::is_regular_file(st.filePath, ec)) continue;
+        if (openFile(st.filePath)) {
+            if (auto* tab = activeTab()) {
+                tab->editor.goToLine(st.line + 1);
+                tab->editor.setCursor({ st.line, st.col });
+            }
+        }
+    }
+
+    if (!tabs_.empty()) {
+        activeTabIndex_ = std::min(savedActiveIdx, tabs_.size() - 1);
+        refreshOutlineTree();
+        refreshActiveTabDiagnostics();
+    }
+
+    if (savedMode.has_value()) {
+        if (*savedMode == MainViewMode::Code && !tabs_.empty()) {
+            mainViewMode_ = MainViewMode::Code;
+        } else if (*savedMode == MainViewMode::Architecture) {
+            mainViewMode_ = MainViewMode::Architecture;
+        }
+    }
+    return true;
+}
+
+void IdeApp::saveCurrentWorkspaceSession() const {
+    if (isHeadlessTestSession()) return;
+    const auto dir = configRootDir();
+    if (dir.empty() || project_.root().empty()) return;
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir / "sessions", ec);
+    {
+        std::ofstream lastOut(dir / "last_workspace.cfg", std::ios::trunc);
+        if (lastOut) {
+            lastOut << "workspace=" << project_.root().string() << "\n";
+        }
+    }
+    saveSession(dir / "sessions" / (workspaceHashHex(project_.root()) + ".cfg"));
+}
+
+void IdeApp::restoreCurrentWorkspaceSession() {
+    if (isHeadlessTestSession()) return;
+    const auto dir = configRootDir();
+    if (dir.empty() || project_.root().empty()) return;
+    loadSession(dir / "sessions" / (workspaceHashHex(project_.root()) + ".cfg"));
+}
+
 void IdeApp::openSettingsModal() {
     openModalOpen_ = false;
     contextMenuOpen_ = false;
@@ -1021,11 +1242,23 @@ void IdeApp::applyAppearanceSettings(const AppearanceSettings& settings, bool pe
     appearance_.leftPanelWidth = std::clamp(settings.leftPanelWidth, 180.0f, 1100.0f);
     appearance_.rightPanelWidth = std::clamp(settings.rightPanelWidth, 180.0f, 1100.0f);
     appearance_.bottomPanelHeight = std::clamp(settings.bottomPanelHeight, 130.0f, 760.0f);
+    appearance_.movieLinesPerSec = std::clamp(std::round(settings.movieLinesPerSec), 1.0f, 30.0f);
+    appearance_.movieMinFileSec = std::clamp(std::round(settings.movieMinFileSec * 2.0f) / 2.0f, 0.5f, 10.0f);
+    appearance_.movieAnimateEdits = settings.movieAnimateEdits;
+
+    if (liveChanges_) {
+        liveChanges_->setMovieConfig(
+            appearance_.movieLinesPerSec,
+            appearance_.movieMinFileSec,
+            appearance_.movieAnimateEdits
+        );
+    }
 
     dock_.setLeftWidth(appearance_.leftPanelWidth);
     dock_.setRightWidth(appearance_.rightPanelWidth);
     dock_.setBottomHeight(appearance_.bottomPanelHeight);
 
+    activeCustomTheme_.reset();
     theme_ = kitui::Theme::forPreset(appearance_.themePreset, kitui::DeviceFormFactor::Desktop);
     syncKitfsTheme();
 
@@ -1077,6 +1310,9 @@ bool IdeApp::saveAppearanceSettings(const std::filesystem::path& path) const {
     out << "dock_left_w=" << static_cast<int>(std::lround(appearance_.leftPanelWidth)) << "\n";
     out << "dock_right_w=" << static_cast<int>(std::lround(appearance_.rightPanelWidth)) << "\n";
     out << "dock_bottom_h=" << static_cast<int>(std::lround(appearance_.bottomPanelHeight)) << "\n";
+    out << "movie_lines_per_sec=" << static_cast<int>(std::lround(appearance_.movieLinesPerSec)) << "\n";
+    out << std::fixed << std::setprecision(1) << "movie_min_file_sec=" << appearance_.movieMinFileSec << "\n";
+    out << "movie_animate_edits=" << (appearance_.movieAnimateEdits ? "1" : "0") << "\n";
     return out.good();
 }
 
@@ -1108,6 +1344,12 @@ bool IdeApp::loadAppearanceSettings(const std::filesystem::path& path) {
             try { loaded.rightPanelWidth = std::stof(val); } catch (...) {}
         } else if (key == "dock_bottom_h") {
             try { loaded.bottomPanelHeight = std::stof(val); } catch (...) {}
+        } else if (key == "movie_lines_per_sec") {
+            try { loaded.movieLinesPerSec = std::stof(val); } catch (...) {}
+        } else if (key == "movie_min_file_sec") {
+            try { loaded.movieMinFileSec = std::stof(val); } catch (...) {}
+        } else if (key == "movie_animate_edits") {
+            loaded.movieAnimateEdits = (val != "0" && val != "false");
         }
     }
     applyAppearanceSettings(loaded, /*persist=*/false);
@@ -1176,6 +1418,8 @@ bool IdeApp::handleSettingsModal(const kit2d::EventFrame& frame) {
                 }
                 if (cat.id == "cat/appearance") {
                     settingsCategory_ = SettingsCategory::Appearance;
+                } else if (cat.id == "cat/live_movie") {
+                    settingsCategory_ = SettingsCategory::LiveMovie;
                 } else if (cat.id == "cat/hotkeys") {
                     settingsCategory_ = SettingsCategory::Hotkeys;
                     settingsHotkeysScrollY_.jumpTo(0.0f);
@@ -1206,6 +1450,43 @@ bool IdeApp::handleSettingsModal(const kit2d::EventFrame& frame) {
                 statusMessage_ = "Appearance reset to defaults";
                 return true;
             }
+            if (settingsCategory_ == SettingsCategory::LiveMovie && settingsResetBtnRect_.contains(ptr->x, ptr->y)) {
+                AppearanceSettings next = appearance_;
+                next.movieLinesPerSec = 5.0f;
+                next.movieMinFileSec = 2.0f;
+                next.movieAnimateEdits = true;
+                applyAppearanceSettings(next, /*persist=*/true);
+                statusMessage_ = "Live Movie settings reset to defaults (5 lines/sec, min 2.0s)";
+                return true;
+            }
+            if (settingsCategory_ == SettingsCategory::LiveMovie) {
+                for (const auto& act : settingsActionRects_) {
+                    if (!act.rect.contains(ptr->x, ptr->y)) continue;
+                    AppearanceSettings next = appearance_;
+                    if (act.id == "movie/lps_dec") next.movieLinesPerSec -= 1.0f;
+                    else if (act.id == "movie/lps_inc") next.movieLinesPerSec += 1.0f;
+                    else if (act.id == "movie/lps_3") next.movieLinesPerSec = 3.0f;
+                    else if (act.id == "movie/lps_5") next.movieLinesPerSec = 5.0f;
+                    else if (act.id == "movie/lps_8") next.movieLinesPerSec = 8.0f;
+                    else if (act.id == "movie/lps_12") next.movieLinesPerSec = 12.0f;
+                    else if (act.id == "movie/lps_20") next.movieLinesPerSec = 20.0f;
+                    else if (act.id == "movie/min_dec") next.movieMinFileSec -= 0.5f;
+                    else if (act.id == "movie/min_inc") next.movieMinFileSec += 0.5f;
+                    else if (act.id == "movie/min_1") next.movieMinFileSec = 1.0f;
+                    else if (act.id == "movie/min_2") next.movieMinFileSec = 2.0f;
+                    else if (act.id == "movie/min_3") next.movieMinFileSec = 3.0f;
+                    else if (act.id == "movie/min_5") next.movieMinFileSec = 5.0f;
+                    else if (act.id == "movie/anim_toggle") next.movieAnimateEdits = !next.movieAnimateEdits;
+
+                    applyAppearanceSettings(next, /*persist=*/true);
+                    std::ostringstream oss;
+                    oss << "Live Movie: " << static_cast<int>(std::lround(appearance_.movieLinesPerSec))
+                        << " lines/sec  |  Min " << std::fixed << std::setprecision(1) << appearance_.movieMinFileSec
+                        << "s/file  |  Animate " << (appearance_.movieAnimateEdits ? "ON" : "OFF");
+                    statusMessage_ = oss.str();
+                    return true;
+                }
+            }
             if (settingsCategory_ == SettingsCategory::Appearance) {
                 for (const auto& act : settingsActionRects_) {
                     if (!act.rect.contains(ptr->x, ptr->y)) continue;
@@ -1215,6 +1496,11 @@ bool IdeApp::handleSettingsModal(const kit2d::EventFrame& frame) {
                     else if (act.id == "theme/midnight") next.themePreset = kitui::ThemePreset::Midnight;
                     else if (act.id == "theme/paper_light") next.themePreset = kitui::ThemePreset::PaperLight;
                     else if (act.id == "theme/carbon") next.themePreset = kitui::ThemePreset::Carbon;
+                    else if (act.id == "theme/open_editor") {
+                        closeSettingsModal();
+                        openThemeEditorTab();
+                        return true;
+                    }
                     else if (act.id == "code_font/dec") next.codeFontPx -= 1.0f;
                     else if (act.id == "code_font/inc") next.codeFontPx += 1.0f;
                     else if (act.id == "code_font/12") next.codeFontPx = 12.0f;
@@ -1287,6 +1573,7 @@ void IdeApp::renderSettingsModal(kit2d::Graphics& g, int logicalW, int logicalH)
     struct CatDef { SettingsCategory cat; const char* id; const char* label; };
     static constexpr CatDef kCats[] = {
         { SettingsCategory::Appearance, "cat/appearance", "Appearance" },
+        { SettingsCategory::LiveMovie,  "cat/live_movie", "Live Movie" },
         { SettingsCategory::Hotkeys,    "cat/hotkeys",    "Hotkeys" },
     };
 
@@ -1324,13 +1611,16 @@ void IdeApp::renderSettingsModal(kit2d::Graphics& g, int logicalW, int logicalH)
         );
         y += 28.0f;
 
-        // 1. IDE Theme Presets
+        // 1. IDE Theme Presets + Visual Theme Editor launcher
         kitui::draw::drawTextFitted(
             g, "IDE Theme",
             static_cast<int>(contentX), static_cast<int>(y),
-            static_cast<int>(innerW), 1, theme_.accent
+            static_cast<int>(innerW - 144.0f), 1, theme_.accent
         );
-        y += 20.0f;
+        const kitui::RectF openEditorBtn { contentX + innerW - 134.0f, y - 5.0f, 134.0f, 22.0f };
+        settingsActionRects_.push_back({ "theme/open_editor", openEditorBtn });
+        kitui::draw::drawButton(g, theme_, openEditorBtn, "Theme Editor...", kitui::ButtonVariant::Secondary, false, true);
+        y += 22.0f;
 
         struct ThemeOpt {
             kitui::ThemePreset preset;
@@ -1495,6 +1785,112 @@ void IdeApp::renderSettingsModal(kit2d::Graphics& g, int logicalW, int logicalH)
         previewEditor_.render(g, theme_, previewRect, /*hasFocus=*/false);
         setColor(g, theme_.border);
         g.drawRect(kitui::draw::toIntRect(previewRect));
+
+        settingsResetBtnRect_ = { contentX, settingsModalRect_.bottom() - 44.0f, 138.0f, 32.0f };
+        kitui::draw::drawButton(g, theme_, settingsResetBtnRect_, "Reset Defaults", kitui::ButtonVariant::Secondary, false, true);
+    } else if (settingsCategory_ == SettingsCategory::LiveMovie) {
+        settingsPrefixRect_ = {};
+        kitui::draw::drawTextFitted(
+            g, "Live Changes Movie & Replay",
+            static_cast<int>(contentX), static_cast<int>(y),
+            static_cast<int>(innerW), 2, theme_.textPrimary
+        );
+        y += 32.0f;
+
+        auto drawMovieRow = [&](const char* label, const std::string& valueStr,
+                                const char* decId, const char* incId,
+                                const std::vector<std::pair<const char*, const char*>>& presets,
+                                const std::string& activePresetId) {
+            const float rowH = 30.0f;
+            tr.drawTextFitted(g, label, contentX, y + (rowH - tr.lineHeight(uiPx)) * 0.5f, 170.0f, uiPx, theme_.textPrimary);
+
+            float rx = contentX + 178.0f;
+            const kitui::RectF decR { rx, y + 3.0f, 28.0f, 24.0f };
+            settingsActionRects_.push_back({ decId, decR });
+            kitui::draw::drawButton(g, theme_, decR, "-", kitui::ButtonVariant::Secondary, false, true);
+            rx = decR.right() + 6.0f;
+
+            const kitui::RectF valR { rx, y + 3.0f, 68.0f, 24.0f };
+            setColor(g, theme_.surface);
+            g.fillRect(kitui::draw::toIntRect(valR));
+            setColor(g, theme_.border);
+            g.drawRect(kitui::draw::toIntRect(valR));
+            const float vw = tr.measureWidth(valueStr, smPx);
+            tr.drawTextFitted(g, valueStr, valR.x + (valR.w - vw) * 0.5f, valR.y + (valR.h - tr.lineHeight(smPx)) * 0.5f, valR.w - 6.0f, smPx, theme_.textPrimary);
+            rx = valR.right() + 6.0f;
+
+            const kitui::RectF incR { rx, y + 3.0f, 28.0f, 24.0f };
+            settingsActionRects_.push_back({ incId, incR });
+            kitui::draw::drawButton(g, theme_, incR, "+", kitui::ButtonVariant::Secondary, false, true);
+            rx = incR.right() + 14.0f;
+
+            for (const auto& [pid, plbl] : presets) {
+                const float pw = std::max(46.0f, tr.measureWidth(plbl, smPx) + 16.0f);
+                if (rx + pw > contentX + innerW) break;
+                const kitui::RectF pr { rx, y + 3.0f, pw, 24.0f };
+                settingsActionRects_.push_back({ pid, pr });
+                kitui::draw::drawButton(
+                    g, theme_, pr, plbl,
+                    activePresetId == pid ? kitui::ButtonVariant::Primary : kitui::ButtonVariant::Secondary,
+                    false, true
+                );
+                rx = pr.right() + 6.0f;
+            }
+            y += rowH + 14.0f;
+        };
+
+        const int lpsInt = static_cast<int>(std::lround(appearance_.movieLinesPerSec));
+        std::string activeLps;
+        if (lpsInt == 3) activeLps = "movie/lps_3";
+        else if (lpsInt == 5) activeLps = "movie/lps_5";
+        else if (lpsInt == 8) activeLps = "movie/lps_8";
+        else if (lpsInt == 12) activeLps = "movie/lps_12";
+        else if (lpsInt == 20) activeLps = "movie/lps_20";
+        drawMovieRow(
+            "Playback Speed", std::to_string(lpsInt) + " l/s",
+            "movie/lps_dec", "movie/lps_inc",
+            { { "movie/lps_3", "3 l/s" }, { "movie/lps_5", "5 l/s" }, { "movie/lps_8", "8 l/s" },
+              { "movie/lps_12", "12 l/s" }, { "movie/lps_20", "20 l/s" } },
+            activeLps
+        );
+
+        std::ostringstream minOss;
+        minOss << std::fixed << std::setprecision(1) << appearance_.movieMinFileSec << "s";
+        std::string activeMin;
+        if (std::fabs(appearance_.movieMinFileSec - 1.0f) < 0.05f) activeMin = "movie/min_1";
+        else if (std::fabs(appearance_.movieMinFileSec - 2.0f) < 0.05f) activeMin = "movie/min_2";
+        else if (std::fabs(appearance_.movieMinFileSec - 3.0f) < 0.05f) activeMin = "movie/min_3";
+        else if (std::fabs(appearance_.movieMinFileSec - 5.0f) < 0.05f) activeMin = "movie/min_5";
+        drawMovieRow(
+            "Min Time per File", minOss.str(),
+            "movie/min_dec", "movie/min_inc",
+            { { "movie/min_1", "1.0s" }, { "movie/min_2", "2.0s" }, { "movie/min_3", "3.0s" }, { "movie/min_5", "5.0s" } },
+            activeMin
+        );
+
+        // Animate Edits & New Files toggle
+        const float rowH = 30.0f;
+        tr.drawTextFitted(g, "Animate Diffs & New Files", contentX, y + (rowH - tr.lineHeight(uiPx)) * 0.5f, 174.0f, uiPx, theme_.textPrimary);
+        const kitui::RectF animBtn { contentX + 178.0f, y + 3.0f, 88.0f, 24.0f };
+        settingsActionRects_.push_back({ "movie/anim_toggle", animBtn });
+        kitui::draw::drawButton(
+            g, theme_, animBtn,
+            appearance_.movieAnimateEdits ? "Enabled" : "Disabled",
+            appearance_.movieAnimateEdits ? kitui::ButtonVariant::Primary : kitui::ButtonVariant::Secondary,
+            false, true
+        );
+        y += rowH + 14.0f;
+
+        // Short explanation card
+        const kitui::RectF infoBox { contentX, y, innerW, 92.0f };
+        setColor(g, theme_.surface);
+        g.fillRect(kitui::draw::toIntRect(infoBox));
+        setColor(g, theme_.border);
+        g.drawRect(kitui::draw::toIntRect(infoBox));
+        tr.drawTextFitted(g, "How Live Movie Playback Works:", infoBox.x + 12.0f, infoBox.y + 10.0f, infoBox.w - 24.0f, uiPx, theme_.accent);
+        tr.drawTextFitted(g, "- Modified files: smoothly scrolls to each change hunk, highlights old code, then swaps in new code.", infoBox.x + 12.0f, infoBox.y + 32.0f, infoBox.w - 24.0f, smPx, theme_.textSecondary);
+        tr.drawTextFitted(g, "- New files: reveals added code line by line at your configured lines/sec speed.", infoBox.x + 12.0f, infoBox.y + 52.0f, infoBox.w - 24.0f, smPx, theme_.textSecondary);
+        tr.drawTextFitted(g, "- Duration per file scales with changed lines, never shorter than Min Time per File.", infoBox.x + 12.0f, infoBox.y + 72.0f, infoBox.w - 24.0f, smPx, theme_.textSecondary);
 
         settingsResetBtnRect_ = { contentX, settingsModalRect_.bottom() - 44.0f, 138.0f, 32.0f };
         kitui::draw::drawButton(g, theme_, settingsResetBtnRect_, "Reset Defaults", kitui::ButtonVariant::Secondary, false, true);
@@ -2249,9 +2645,10 @@ void IdeApp::openDiffTab(
             tabs_[i]->diffView->setDiff(headerTitle, subtitle, unifiedDiff);
             activeTabIndex_ = i;
             mainViewMode_ = MainViewMode::Code;
-            dock_.closeAllPanels();
+            dock_.closeOverlayPanels();
             terminalFocused_ = false;
             focusedAiPanelId_.clear();
+            projectTreeFocused_ = false;
             return;
         }
     }
@@ -2264,9 +2661,10 @@ void IdeApp::openDiffTab(
     tabs_.push_back(std::move(tab));
     activeTabIndex_ = tabs_.size() - 1;
     mainViewMode_ = MainViewMode::Code;
-    dock_.closeAllPanels();
+    dock_.closeOverlayPanels();
     terminalFocused_ = false;
     focusedAiPanelId_.clear();
+    projectTreeFocused_ = false;
 }
 
 void IdeApp::openGitHistoryTab(
@@ -2282,9 +2680,10 @@ void IdeApp::openGitHistoryTab(
             tabs_[i]->historyView->setHistory(targetPath, repoDir, formattedLog);
             activeTabIndex_ = i;
             mainViewMode_ = MainViewMode::Code;
-            dock_.closeAllPanels();
+            dock_.closeOverlayPanels();
             terminalFocused_ = false;
             focusedAiPanelId_.clear();
+            projectTreeFocused_ = false;
             return;
         }
     }
@@ -2298,9 +2697,10 @@ void IdeApp::openGitHistoryTab(
     tabs_.push_back(std::move(tab));
     activeTabIndex_ = tabs_.size() - 1;
     mainViewMode_ = MainViewMode::Code;
-    dock_.closeAllPanels();
+    dock_.closeOverlayPanels();
     terminalFocused_ = false;
     focusedAiPanelId_.clear();
+    projectTreeFocused_ = false;
 }
 
 void IdeApp::runGitActionForPath(const std::string& gitAction, const std::filesystem::path& targetPath) {
@@ -2353,6 +2753,73 @@ void IdeApp::runGitActionForPath(const std::string& gitAction, const std::filesy
         }
         return;
     }
+}
+
+void IdeApp::openLiveChangesTab() {
+    if (liveChanges_) {
+        liveChanges_->ensureBaselineCaptured();
+    }
+    for (std::size_t i = 0; i < tabs_.size(); ++i) {
+        if (tabs_[i]->kind == TabKind::LiveChanges) {
+            activeTabIndex_ = i;
+            mainViewMode_ = MainViewMode::Code;
+            terminalFocused_ = false;
+            focusedAiPanelId_.clear();
+            projectTreeFocused_ = false;
+            dock_.closeOverlayPanels();
+            statusMessage_ = "Live Changes  |  Full-screen live edits & movie replay";
+            return;
+        }
+    }
+    auto tab = std::make_unique<EditorTab>();
+    tab->id = "tab/live_changes";
+    tab->kind = TabKind::LiveChanges;
+    tab->title = "Live Changes";
+    tabs_.push_back(std::move(tab));
+    activeTabIndex_ = tabs_.size() - 1;
+    mainViewMode_ = MainViewMode::Code;
+    terminalFocused_ = false;
+    focusedAiPanelId_.clear();
+    projectTreeFocused_ = false;
+    dock_.closeOverlayPanels();
+    statusMessage_ = "Live Changes  |  Full-screen live edits & movie replay";
+}
+
+void IdeApp::openThemeEditorTab() {
+    for (std::size_t i = 0; i < tabs_.size(); ++i) {
+        if (tabs_[i]->kind == TabKind::ThemeEditor) {
+            activeTabIndex_ = i;
+            mainViewMode_ = MainViewMode::Code;
+            terminalFocused_ = false;
+            return;
+        }
+    }
+    auto tab = std::make_unique<EditorTab>();
+    tab->id = "tab/theme_editor";
+    tab->kind = TabKind::ThemeEditor;
+    tab->title = "Theme Editor";
+    tab->themeEditor = std::make_unique<ThemeEditorView>();
+    if (activeCustomTheme_.has_value()) {
+        tab->themeEditor->setDocument(*activeCustomTheme_);
+    } else {
+        tab->themeEditor->setDocument(CustomThemeDocument::fromPreset(appearance_.themePreset));
+    }
+    tab->themeEditor->setOnApply([this](const CustomThemeDocument& doc) {
+        applyCustomTheme(doc);
+    });
+    tabs_.push_back(std::move(tab));
+    activeTabIndex_ = tabs_.size() - 1;
+    mainViewMode_ = MainViewMode::Code;
+    terminalFocused_ = false;
+    statusMessage_ = "Theme Editor  |  Click any IDE element or code token to customize its color";
+}
+
+void IdeApp::applyCustomTheme(const CustomThemeDocument& doc) {
+    activeCustomTheme_ = doc;
+    theme_ = doc.ideTheme;
+    theme_.isLight = doc.isLight;
+    theme_.syntax = doc.paletteForLanguage("cpp");
+    syncKitfsTheme();
 }
 
 void IdeApp::openCommitDiff(const GitHistoryView& history, const GitCommitEntry& commit) {
@@ -2611,7 +3078,8 @@ bool IdeApp::handleCreateModal(const kit2d::EventFrame& frame) {
                 refreshProjectTree();
                 openFile(newFile);
                 mainViewMode_ = MainViewMode::Code;
-                dock_.closeAllPanels();
+                dock_.closeOverlayPanels();
+                projectTreeFocused_ = false;
                 statusMessage_ = "Created file: " + newFile.filename().string();
             }
         } else if (createModalKindId_.rfind("fnew/tpl/", 0) == 0) {
@@ -2624,7 +3092,8 @@ bool IdeApp::handleCreateModal(const kit2d::EventFrame& frame) {
                 refreshArchitecture(/*async=*/true);
                 openFile(*created);
                 mainViewMode_ = MainViewMode::Code;
-                dock_.closeAllPanels();
+                dock_.closeOverlayPanels();
+                projectTreeFocused_ = false;
                 statusMessage_ = "Created " + created->filename().string();
             }
         }
@@ -2973,13 +3442,18 @@ bool IdeApp::handlePanelFrame(const std::string& panelId, kitui::RectF content, 
         else if (dg.right.open && dg.right.activePanelId == "panel/project") slot = &dg.right;
         else if (dg.bottom.open && dg.bottom.activePanelId == "panel/project") slot = &dg.bottom;
         if (slot) {
-            const float btnW = 58.0f;
+            const float btnW = 28.0f;
             projectFlattenBtnRect_ = { slot->moveButtonRect.x - btnW - 6.0f, slot->moveButtonRect.y, btnW, slot->moveButtonRect.h };
         } else {
             projectFlattenBtnRect_ = {};
         }
         for (const auto& p : frame.pointerEvents) {
             if (const auto* ptr = std::get_if<kit2d::PointerEvent>(&p)) {
+                if (ptr->leftClick && content.contains(ptr->x, ptr->y)) {
+                    terminalFocused_ = false;
+                    focusedAiPanelId_.clear();
+                    projectTreeFocused_ = true;
+                }
                 if (ptr->leftClick && projectFlattenBtnRect_.contains(ptr->x, ptr->y)) {
                     project_.setFlattenPackages(!project_.flattenPackages());
                     refreshProjectTree();
@@ -2990,7 +3464,8 @@ bool IdeApp::handlePanelFrame(const std::string& panelId, kitui::RectF content, 
                 }
             }
         }
-        if (const auto act = projectTree_.handleFrame(content, frame)) {
+        const bool treeHasFocus = projectTreeFocused_ && !terminalFocused_ && focusedAiPanelId_.empty() && !findBarOpen_;
+        if (const auto act = projectTree_.handleFrame(content, frame, treeHasFocus)) {
             if (act->kind == kitui::TreeAction::Kind::ToggledFolder) {
                 project_.toggleExpanded(act->nodeId);
                 refreshProjectTree(/*refreshGit=*/false);
@@ -2999,14 +3474,25 @@ bool IdeApp::handlePanelFrame(const std::string& panelId, kitui::RectF content, 
                 mainViewMode_ = MainViewMode::Code;
                 terminalFocused_ = false;
                 focusedAiPanelId_.clear();
-                dock_.closeAllPanels(); // Auto-hide temporary Files overlay after picking a file
+                projectTreeFocused_ = false;
+                dock_.closeOverlayPanels(); // Auto-hide temporary overlays; keep docked Left panel open
             } else if (act->kind == kitui::TreeAction::Kind::RightClicked) {
+                projectTreeFocused_ = true;
                 openFileContextMenu(act->pointerX, act->pointerY, act->nodeId);
             }
             return true;
         }
     } else if (panelId == "panel/cmake") {
-        if (const auto act = cmakeTree_.handleFrame(content, frame)) {
+        for (const auto& p : frame.pointerEvents) {
+            if (const auto* ptr = std::get_if<kit2d::PointerEvent>(&p)) {
+                if (ptr->leftClick && content.contains(ptr->x, ptr->y)) {
+                    terminalFocused_ = false;
+                    focusedAiPanelId_.clear();
+                }
+            }
+        }
+        const bool treeHasFocus = !terminalFocused_ && focusedAiPanelId_.empty() && !findBarOpen_;
+        if (const auto act = cmakeTree_.handleFrame(content, frame, treeHasFocus)) {
             if (act->kind == kitui::TreeAction::Kind::ToggledFolder) {
                 cmake_.toggleGroup(act->nodeId);
                 refreshCMakeTree();
@@ -3016,7 +3502,16 @@ bool IdeApp::handlePanelFrame(const std::string& panelId, kitui::RectF content, 
             return true;
         }
     } else if (panelId == "panel/outline") {
-        if (const auto act = outlineTree_.handleFrame(content, frame)) {
+        for (const auto& p : frame.pointerEvents) {
+            if (const auto* ptr = std::get_if<kit2d::PointerEvent>(&p)) {
+                if (ptr->leftClick && content.contains(ptr->x, ptr->y)) {
+                    terminalFocused_ = false;
+                    focusedAiPanelId_.clear();
+                }
+            }
+        }
+        const bool treeHasFocus = !terminalFocused_ && focusedAiPanelId_.empty() && !findBarOpen_;
+        if (const auto act = outlineTree_.handleFrame(content, frame, treeHasFocus)) {
             const std::size_t idx = static_cast<std::size_t>(std::atoi(act->nodeId.c_str()));
             if (idx < currentOutline_.size()) {
                 if (auto* tab = activeTab()) {
@@ -3162,6 +3657,17 @@ bool IdeApp::handlePanelFrame(const std::string& panelId, kitui::RectF content, 
 
 void IdeApp::handleFrame(const kit2d::EventFrame& frame, int logicalW, int logicalH) {
     tooltip_.beginFrame();
+    // Update live busy indicators on dock rail tabs (Terminal tabs + AI agent CLIs)
+    {
+        bool anyTermBusy = false;
+        for (const auto& tt : terminalTabs_) {
+            if (tt->view.isBusy()) { anyTermBusy = true; break; }
+        }
+        dock_.setPanelBusy("panel/terminal", anyTermBusy);
+        for (const auto& av : aiAgentViews_) {
+            dock_.setPanelBusy(av->panelId(), av->isBusy());
+        }
+    }
     // Drain any incoming prompts / commands from paired phone companions (codeblast-mobile)
     processRemoteActions();
     kitui::RippleManager::instance().handlePointerFrame(frame);
@@ -3303,8 +3809,79 @@ void IdeApp::handleFrame(const kit2d::EventFrame& frame, int logicalW, int logic
         }
     }
 
-    viewToggleBtnRect_ = { geom.centerArea.right() - 94.0f, geom.centerArea.y + 5.0f, 88.0f, 24.0f };
-    statusRemoteBtnRect_ = { viewToggleBtnRect_.x - 74.0f, geom.centerArea.y + 5.0f, 68.0f, 24.0f };
+    viewToggleBtnRect_ = { geom.centerArea.right() - 36.0f, geom.centerArea.y + 5.0f, 30.0f, 24.0f };
+    statusRemoteBtnRect_ = { viewToggleBtnRect_.x - 36.0f, geom.centerArea.y + 5.0f, 30.0f, 24.0f };
+    liveChangesBtnRect_ = { statusRemoteBtnRect_.x - 36.0f, geom.centerArea.y + 5.0f, 30.0f, 24.0f };
+
+    // Hover tooltips for toolbar & panel header icon buttons
+    if (!contextMenuOpen_ && !fileContextMenuOpen_ && openMenuId_.empty() &&
+        !openModalOpen_ && !settingsModalOpen_ && !remoteModalOpen_ &&
+        !aiStatusModalOpen_ && !fixPromptModalOpen_ && !createModalOpen_) {
+        if (viewToggleBtnRect_.contains(lastMouseX_, lastMouseY_)) {
+            const bool inArch = (mainViewMode_ == MainViewMode::Architecture);
+            tooltip_.request(
+                "tb/view_toggle", viewToggleBtnRect_, lastMouseX_, lastMouseY_,
+                { inArch ? "Architecture View" : "Code View",
+                  inArch ? "Click to switch to Code View" : "Click to switch to Architecture View",
+                  "", theme_.accent }
+            );
+        } else if (statusRemoteBtnRect_.contains(lastMouseX_, lastMouseY_)) {
+            const bool on = remoteBridge_.isRunning();
+            tooltip_.request(
+                "tb/remote", statusRemoteBtnRect_, lastMouseX_, lastMouseY_,
+                { on ? "Phone Remote (Active)" : "Phone Remote",
+                  on ? "Mobile companion bridge is running. Click to manage pairing."
+                     : "Pair and control CodeBlast from your phone.",
+                  "", on ? kit2d::Color { 74, 222, 128, 255 } : theme_.accent }
+            );
+        } else if (liveChangesBtnRect_.contains(lastMouseX_, lastMouseY_)) {
+            tooltip_.request(
+                "tb/live_changes_full", liveChangesBtnRect_, lastMouseX_, lastMouseY_,
+                { "Live Changes (Full Screen)",
+                  "Watch live AI edits and session movie replay in a full-screen side-by-side tab.",
+                  "", kit2d::Color { 251, 191, 36, 255 } }
+            );
+        } else if (geom.left.open && geom.left.activePanelId == "panel/project" &&
+                   projectFlattenBtnRect_.contains(lastMouseX_, lastMouseY_)) {
+            tooltip_.request(
+                "tb/flatten", projectFlattenBtnRect_, lastMouseX_, lastMouseY_,
+                { project_.flattenPackages() ? "Flatten Packages (On)" : "Flatten Packages (Off)",
+                  "Collapse single-child nested directories into compact package paths.",
+                  "", theme_.accent }
+            );
+        } else if (mainViewMode_ == MainViewMode::Architecture && archView_.filterAllRect().contains(lastMouseX_, lastMouseY_)) {
+            tooltip_.request(
+                "tb/arch_all", archView_.filterAllRect(), lastMouseX_, lastMouseY_,
+                { "Show All Components", "Display every module and class in the current scope.", "", theme_.accent }
+            );
+        } else if (mainViewMode_ == MainViewMode::Architecture && archView_.filterDiffRect().contains(lastMouseX_, lastMouseY_)) {
+            tooltip_.request(
+                "tb/arch_diff", archView_.filterDiffRect(), lastMouseX_, lastMouseY_,
+                { "Git Diff Filter", "Show only components with uncommitted Git changes.", "", kit2d::Color { 251, 191, 36, 255 } }
+            );
+        } else if (mainViewMode_ == MainViewMode::Architecture && archView_.filterHotRect().contains(lastMouseX_, lastMouseY_)) {
+            tooltip_.request(
+                "tb/arch_hotspots", archView_.filterHotRect(), lastMouseX_, lastMouseY_,
+                { "Hotspots Filter", "Show only complex components (split candidates, cycles, or >60-line functions).", "", theme_.danger }
+            );
+        } else if (mainViewMode_ == MainViewMode::Architecture && archView_.refreshBtnRect().contains(lastMouseX_, lastMouseY_)) {
+            tooltip_.request(
+                "tb/arch_refresh", archView_.refreshBtnRect(), lastMouseX_, lastMouseY_,
+                { "Refresh Architecture", "Re-analyze workspace architecture and Git diff.", "", theme_.accent }
+            );
+        } else {
+            const kitui::DockSlotRects* slots[3] = { &geom.left, &geom.right, &geom.bottom };
+            for (const auto* sl : slots) {
+                if (sl->open && sl->moveButtonRect.contains(lastMouseX_, lastMouseY_)) {
+                    tooltip_.request(
+                        "tb/layout:" + sl->activePanelId, sl->moveButtonRect, lastMouseX_, lastMouseY_,
+                        { "Panel Layout", "Move this panel to Left, Right, or Bottom dock.", "", theme_.accent }
+                    );
+                    break;
+                }
+            }
+        }
+    }
 
     if (!usingNativeMenuBar_ && handleMenuBarFrame(frame, menuBarRect)) {
         return;
@@ -3373,6 +3950,7 @@ void IdeApp::handleFrame(const kit2d::EventFrame& frame, int logicalW, int logic
             }
         }
         terminalFocused_ = focusedAiPanelId_.empty() && isPanelActive("panel/terminal");
+        projectTreeFocused_ = focusedAiPanelId_.empty() && !terminalFocused_ && isPanelActive("panel/project");
         return;
     }
 
@@ -3381,6 +3959,11 @@ void IdeApp::handleFrame(const kit2d::EventFrame& frame, int logicalW, int logic
         if (const auto* ptr = std::get_if<kit2d::PointerEvent>(&ptrInput)) {
             if (ptr->leftClick) {
                 if (geom.topBar.contains(ptr->x, ptr->y) && handleTopBarClick(ptr->x, ptr->y)) {
+                    return;
+                }
+                // Clicking Live Changes button next to Remote / Arch / Code on the top-right bar
+                if (liveChangesBtnRect_.contains(ptr->x, ptr->y)) {
+                    openLiveChangesTab();
                     return;
                 }
                 // Clicking Remote button next to Arch / Code on the top-right of the workspace header bar
@@ -3400,18 +3983,20 @@ void IdeApp::handleFrame(const kit2d::EventFrame& frame, int logicalW, int logic
                         : "Code View";
                     return;
                 }
-                // Clicking on Code/Architecture outside the open temporary panel auto-hides the overlay!
-                if (dock_.hasAnyOpenPanel() && geom.centerArea.contains(ptr->x, ptr->y) &&
-                    !dock_.containsOpenPanel(ptr->x, ptr->y)) {
-                    dock_.closeAllPanels();
+                // Clicking on Code/Architecture outside any open temporary overlay auto-hides overlays (keeps docked Left open)
+                if (dock_.hasAnyOpenOverlayPanel() && geom.centerArea.contains(ptr->x, ptr->y) &&
+                    !dock_.containsOpenOverlayPanel(ptr->x, ptr->y)) {
+                    dock_.closeOverlayPanels();
                     terminalFocused_ = false;
                     focusedAiPanelId_.clear();
+                    projectTreeFocused_ = false;
                 }
-                if (!dock_.hasAnyOpenPanel() && mainViewMode_ == MainViewMode::Code) {
+                if (!dock_.hasAnyOpenOverlayPanel() && mainViewMode_ == MainViewMode::Code) {
                     for (std::size_t i = 0; i < tabCloseRects_.size(); ++i) {
                         if (tabCloseRects_[i].contains(ptr->x, ptr->y)) {
                             closeTab(i);
                             terminalFocused_ = false;
+                            projectTreeFocused_ = false;
                             return;
                         }
                     }
@@ -3419,26 +4004,35 @@ void IdeApp::handleFrame(const kit2d::EventFrame& frame, int logicalW, int logic
                         if (tabRects_[i].contains(ptr->x, ptr->y)) {
                             activeTabIndex_ = i;
                             terminalFocused_ = false;
+                            projectTreeFocused_ = false;
                             refreshOutlineTree();
                             refreshActiveTabDiagnostics();
                             return;
                         }
                     }
                 }
-                if (geom.centerArea.contains(ptr->x, ptr->y) && !dock_.containsOpenPanel(ptr->x, ptr->y)) {
+                if (geom.centerArea.contains(ptr->x, ptr->y) && !dock_.containsOpenOverlayPanel(ptr->x, ptr->y)) {
                     terminalFocused_ = false;
                     focusedAiPanelId_.clear();
+                    projectTreeFocused_ = false;
                 }
             }
         }
     }
 
-    // Active temporary overlay panel consumes input over the center workspace
-    if (geom.left.open && handlePanelFrame(geom.left.activePanelId, geom.left.contentRect, frame)) return;
-    if (geom.right.open && handlePanelFrame(geom.right.activePanelId, geom.right.contentRect, frame)) return;
+    // Active temporary overlay panels (Bottom / Right) consume input first, even where they cover the docked Left panel
     if (geom.bottom.open && handlePanelFrame(geom.bottom.activePanelId, geom.bottom.contentRect, frame)) return;
-    // Block pointer events that land inside an open overlay panel from bleeding into Code/Arch underneath
-    if (dock_.hasAnyOpenPanel()) {
+    if (geom.right.open && handlePanelFrame(geom.right.activePanelId, geom.right.contentRect, frame)) return;
+    if (dock_.hasAnyOpenOverlayPanel()) {
+        for (const auto& ptrInput : frame.pointerEvents) {
+            if (const auto* ptr = std::get_if<kit2d::PointerEvent>(&ptrInput)) {
+                if (dock_.containsOpenOverlayPanel(ptr->x, ptr->y)) return;
+            }
+        }
+    }
+    if (geom.left.open && handlePanelFrame(geom.left.activePanelId, geom.left.contentRect, frame)) return;
+    // Block pointer events that land inside the docked Left panel from bleeding into Code/Arch
+    if (geom.left.open) {
         for (const auto& ptrInput : frame.pointerEvents) {
             if (const auto* ptr = std::get_if<kit2d::PointerEvent>(&ptrInput)) {
                 if (dock_.containsOpenPanel(ptr->x, ptr->y)) return;
@@ -3509,6 +4103,18 @@ void IdeApp::handleFrame(const kit2d::EventFrame& frame, int logicalW, int logic
             if (const auto clickedCommit = tab->historyView->handleFrame(editorRect_, frame)) {
                 openCommitDiff(*tab->historyView, *clickedCommit);
             }
+            return;
+        }
+        if (tab->kind == TabKind::ThemeEditor && tab->themeEditor) {
+            tab->themeEditor->handleFrame(editorRect_, frame, !findBarOpen_ && !terminalFocused_ && focusedAiPanelId_.empty());
+            return;
+        }
+        if (tab->kind == TabKind::LiveChanges && liveChanges_) {
+            liveChanges_->handleFrame(
+                editorRect_, frame,
+                LiveChangesView::Layout::SideBySide,
+                !findBarOpen_ && !terminalFocused_ && focusedAiPanelId_.empty()
+            );
             return;
         }
         // Right-click inside Code View -> open Fix Prompt context menu for problem at clicked line
@@ -3704,6 +4310,10 @@ bool IdeApp::executeMenuAction(const std::string& actionId) {
         next.themePreset = kitui::ThemePreset::Carbon;
         applyAppearanceSettings(next, /*persist=*/true);
         statusMessage_ = "Theme switched to Carbon";
+        return true;
+    }
+    if (actionId == "act/theme_editor") {
+        openThemeEditorTab();
         return true;
     }
     if (actionId == "act/build") { triggerBuild(); return true; }
@@ -4096,17 +4706,48 @@ void IdeApp::renderMenuDropdown(kit2d::Graphics& g, int logicalW, int logicalH) 
 }
 
 void IdeApp::renderCenterWorkspace(kit2d::Graphics& g, kitui::RectF area) {
-    viewToggleBtnRect_ = { area.right() - 94.0f, area.y + 5.0f, 88.0f, 24.0f };
-    statusRemoteBtnRect_ = { viewToggleBtnRect_.x - 74.0f, area.y + 5.0f, 68.0f, 24.0f };
-    auto drawViewToggle = [&]() {
-        const bool remoteOn = remoteBridge_.isRunning();
-        kitui::draw::drawButton(
-            g, theme_, statusRemoteBtnRect_, "Remote",
-            remoteOn ? kitui::ButtonVariant::Primary : kitui::ButtonVariant::Secondary,
-            false, true
+    viewToggleBtnRect_ = { area.right() - 36.0f, area.y + 5.0f, 30.0f, 24.0f };
+    statusRemoteBtnRect_ = { viewToggleBtnRect_.x - 36.0f, area.y + 5.0f, 30.0f, 24.0f };
+    liveChangesBtnRect_ = { statusRemoteBtnRect_.x - 36.0f, area.y + 5.0f, 30.0f, 24.0f };
+    auto drawIconToolbarBtn = [&](kitui::RectF r, kitui::IconId icon, bool highlighted, kit2d::Color iconCol) {
+        const bool hovered = r.contains(lastMouseX_, lastMouseY_);
+        setColor(g, highlighted ? theme_.surfaceSelected : (hovered ? theme_.surfaceElevated : theme_.badgeBg));
+        g.fillRect(kitui::draw::toIntRect(r));
+        kitui::draw::drawRipple(g, theme_, r);
+        setColor(g, (highlighted || hovered) ? theme_.focusRing : theme_.border);
+        g.drawRect(kitui::draw::toIntRect(r));
+        const float icoSz = 16.0f;
+        kitui::IconAtlas::instance().draw(
+            g, icon,
+            r.x + (r.w - icoSz) * 0.5f,
+            r.y + (r.h - icoSz) * 0.5f,
+            icoSz, iconCol
         );
-        const std::string lbl = (mainViewMode_ == MainViewMode::Architecture) ? "Arch" : "Code";
-        kitui::draw::drawButton(g, theme_, viewToggleBtnRect_, lbl, kitui::ButtonVariant::Primary, false, true);
+    };
+    auto drawViewToggle = [&]() {
+        const bool liveActive = (mainViewMode_ == MainViewMode::Code) &&
+            (activeTab() && activeTab()->kind == TabKind::LiveChanges);
+        const bool hasChanges = liveChanges_ && liveChanges_->changedFileCount() > 0;
+        drawIconToolbarBtn(
+            liveChangesBtnRect_,
+            kitui::IconId::ToolbarDiff,
+            liveActive,
+            (liveActive || hasChanges) ? kit2d::Color { 251, 191, 36, 255 } : theme_.textPrimary
+        );
+        const bool remoteOn = remoteBridge_.isRunning();
+        drawIconToolbarBtn(
+            statusRemoteBtnRect_,
+            kitui::IconId::ToolbarRemote,
+            remoteOn,
+            remoteOn ? kit2d::Color { 74, 222, 128, 255 } : theme_.textPrimary
+        );
+        const bool inArch = (mainViewMode_ == MainViewMode::Architecture);
+        drawIconToolbarBtn(
+            viewToggleBtnRect_,
+            inArch ? kitui::IconId::ToolbarArch : kitui::IconId::ToolbarCode,
+            true,
+            theme_.accent
+        );
     };
 
     if (mainViewMode_ == MainViewMode::Architecture) {
@@ -4117,6 +4758,22 @@ void IdeApp::renderCenterWorkspace(kit2d::Graphics& g, kitui::RectF area) {
 
     setColor(g, theme_.background);
     g.fillRect(kitui::draw::toIntRect(area));
+
+    // When no tabs are open, render a clean, unbroken dark editor surface (no empty tab bar or placeholder text).
+    if (tabs_.empty()) {
+        tabRects_.clear();
+        tabCloseRects_.clear();
+        editorRect_ = area;
+        setColor(g, theme_.border);
+        g.fillRect(kitui::draw::toIntRect({ area.x, area.y, area.w, 1.0f }));
+        g.fillRect(kitui::draw::toIntRect({ area.right() - 1.0f, area.y, 1.0f, area.h }));
+        g.fillRect(kitui::draw::toIntRect({ area.x, area.bottom() - 1.0f, area.w, 1.0f }));
+        if (!dock_.isSideOpen(kitui::DockSide::Left)) {
+            g.fillRect(kitui::draw::toIntRect({ area.x, area.y, 1.0f, area.h }));
+        }
+        drawViewToggle();
+        return;
+    }
 
     // Editor tab bar (VS Code / Antigravity connected tab style)
     const float tabBarH = 34.0f;
@@ -4149,16 +4806,20 @@ void IdeApp::renderCenterWorkspace(kit2d::Graphics& g, kitui::RectF area) {
             g.fillRect(kitui::draw::toIntRect(r));
             setColor(g, theme_.border);
             g.fillRect(kitui::draw::toIntRect({ r.x, r.y, r.w, 1.0f }));
-            g.fillRect(kitui::draw::toIntRect({ r.x, r.y, 1.0f, r.h }));
+            // Skip left border on the first tab when adjacent to the docked Left splitter to avoid a 2px double seam
+            if (i > 0 || !dock_.isSideOpen(kitui::DockSide::Left)) {
+                g.fillRect(kitui::draw::toIntRect({ r.x, r.y, 1.0f, r.h }));
+            }
             g.fillRect(kitui::draw::toIntRect({ r.right() - 1.0f, r.y, 1.0f, r.h }));
-        } else {
+        } else if (i + 1 != activeTabIndex_) {
+            // Only draw the subtle inactive divider when the next tab isn't the active tab (which draws its own left border)
             setColor(g, theme_.border);
             g.fillRect(kitui::draw::toIntRect({ r.right() - 1.0f, r.y + 7.0f, 1.0f, r.h - 14.0f }));
         }
 
         const float textY = r.y + (r.h - tabLineH) * 0.5f;
         tr.drawTextFitted(g, title, r.x + 12.0f, textY, tw - 36.0f, tabFontPx, active ? theme_.textPrimary : theme_.textSecondary);
-        const bool closeHovered = !dock_.hasAnyOpenPanel() && closeR.contains(lastMouseX_, lastMouseY_);
+        const bool closeHovered = !dock_.hasAnyOpenOverlayPanel() && closeR.contains(lastMouseX_, lastMouseY_);
         drawTabCloseButton(g, theme_, closeR, closeHovered, active);
         tx += tw;
     }
@@ -4210,8 +4871,20 @@ void IdeApp::renderCenterWorkspace(kit2d::Graphics& g, kitui::RectF area) {
             tab->diffView->render(g, theme_, editorRect_);
         } else if (tab->kind == TabKind::GitHistory && tab->historyView) {
             tab->historyView->render(g, theme_, editorRect_);
+        } else if (tab->kind == TabKind::ThemeEditor && tab->themeEditor) {
+            tab->themeEditor->render(g, theme_, editorRect_);
+        } else if (tab->kind == TabKind::LiveChanges && liveChanges_) {
+            liveChanges_->render(
+                g, theme_, editorRect_,
+                LiveChangesView::Layout::SideBySide,
+                !findBarOpen_ && !terminalFocused_ && focusedAiPanelId_.empty()
+            );
         } else {
-            tab->editor.render(g, theme_, editorRect_, !findBarOpen_ && !terminalFocused_ && focusedAiPanelId_.empty());
+            kitui::Theme editorTheme = theme_;
+            if (activeCustomTheme_.has_value()) {
+                editorTheme.syntax = activeCustomTheme_->paletteForLanguage(tab->editor.languageId());
+            }
+            tab->editor.render(g, editorTheme, editorRect_, !findBarOpen_ && !terminalFocused_ && focusedAiPanelId_.empty());
         }
     } else {
         kitui::draw::drawTextFitted(
@@ -4225,12 +4898,14 @@ void IdeApp::renderCenterWorkspace(kit2d::Graphics& g, kitui::RectF area) {
         );
     }
 
-    // Frame the editor canvas cleanly on left, right, and bottom starting at tabBar.bottom() - 1
-    // so it meets the tab bar divider without intersecting the top bar or outer rails.
+    // Frame the editor canvas cleanly on right and bottom (and left only when no docked Left panel)
+    // starting at tabBar.bottom() - 1 so it meets the tab bar divider seamlessly.
     const float frameTop = tabBar.bottom() - 1.0f;
     const float frameH = std::max(0.0f, area.bottom() - frameTop);
     setColor(g, theme_.border);
-    g.fillRect(kitui::draw::toIntRect({ area.x, frameTop, 1.0f, frameH }));
+    if (!dock_.isSideOpen(kitui::DockSide::Left)) {
+        g.fillRect(kitui::draw::toIntRect({ area.x, frameTop, 1.0f, frameH }));
+    }
     g.fillRect(kitui::draw::toIntRect({ area.right() - 1.0f, frameTop, 1.0f, frameH }));
     g.fillRect(kitui::draw::toIntRect({ area.x, area.bottom() - 1.0f, area.w, 1.0f }));
     drawViewToggle();
@@ -4244,7 +4919,7 @@ void IdeApp::renderPanelContent(kit2d::Graphics& g, const std::string& panelId, 
         else if (dg.right.open && dg.right.activePanelId == "panel/project") slot = &dg.right;
         else if (dg.bottom.open && dg.bottom.activePanelId == "panel/project") slot = &dg.bottom;
         if (slot) {
-            const float btnW = 58.0f;
+            const float btnW = 28.0f;
             projectFlattenBtnRect_ = { slot->moveButtonRect.x - btnW - 6.0f, slot->moveButtonRect.y, btnW, slot->moveButtonRect.h };
             const bool active = project_.flattenPackages();
             setColor(g, active ? theme_.surfaceSelected : theme_.badgeBg);
@@ -4252,13 +4927,13 @@ void IdeApp::renderPanelContent(kit2d::Graphics& g, const std::string& panelId, 
             kitui::draw::drawRipple(g, theme_, projectFlattenBtnRect_);
             setColor(g, active ? theme_.focusRing : theme_.border);
             g.drawRect(kitui::draw::toIntRect(projectFlattenBtnRect_));
-            auto& tr = kitui::TextRenderer::instance();
-            const float lblPx = tr.smallFontPx();
-            const float lblW = tr.measureWidth("Flatten", lblPx);
-            const float lx = projectFlattenBtnRect_.x + std::max(4.0f, (projectFlattenBtnRect_.w - lblW) * 0.5f);
-            const float ly = projectFlattenBtnRect_.y + (projectFlattenBtnRect_.h - tr.lineHeight(lblPx)) * 0.5f;
-            tr.drawTextFitted(
-                g, "Flatten", lx, ly, projectFlattenBtnRect_.w - 6.0f, lblPx,
+            const float icoSz = std::min(15.0f, std::min(projectFlattenBtnRect_.w, projectFlattenBtnRect_.h) - 4.0f);
+            kitui::IconAtlas::instance().draw(
+                g,
+                kitui::IconId::ToolbarFlatten,
+                projectFlattenBtnRect_.x + (projectFlattenBtnRect_.w - icoSz) * 0.5f,
+                projectFlattenBtnRect_.y + (projectFlattenBtnRect_.h - icoSz) * 0.5f,
+                icoSz,
                 active ? theme_.accent : theme_.textSecondary
             );
         }
@@ -4313,14 +4988,44 @@ void IdeApp::renderPanelContent(kit2d::Graphics& g, const std::string& panelId, 
                 kitui::draw::drawRipple(g, theme_, r);
 
                 const float textY = r.y + (r.h - tabLineH) * 0.5f;
-                tr.drawTextFitted(g, terminalTabs_[i]->title, r.x + 10.0f, textY, tw - 34.0f, tabFontPx, active ? theme_.textPrimary : theme_.textSecondary);
+                const bool busy = terminalTabs_[i]->view.isBusy();
+                if (busy) {
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()
+                    ).count();
+                    const int phase = static_cast<int>((ms / 130) % 4);
+                    static constexpr float kDx[4] = { 0.0f, 2.5f, 0.0f, -2.5f };
+                    static constexpr float kDy[4] = { -2.5f, 0.0f, 2.5f, 0.0f };
+                    const float scx = r.x + 11.0f;
+                    const float scy = r.centerY();
+                    for (int sp = 0; sp < 4; ++sp) {
+                        const int dist = (phase - sp + 4) % 4;
+                        const std::uint8_t al = (dist == 0) ? 255 : ((dist == 1) ? 165 : ((dist == 2) ? 95 : 45));
+                        setColor(g, { theme_.accent.r, theme_.accent.g, theme_.accent.b, al });
+                        g.fillRect(kitui::draw::toIntRect({ scx + kDx[sp] - 1.0f, scy + kDy[sp] - 1.0f, 2.5f, 2.5f }));
+                    }
+                }
+                const float titleX = r.x + (busy ? 20.0f : 10.0f);
+                tr.drawTextFitted(g, terminalTabs_[i]->title, titleX, textY, tw - (busy ? 44.0f : 34.0f), tabFontPx, active ? theme_.textPrimary : theme_.textSecondary);
                 drawTabCloseButton(g, theme_, closeR, closeR.contains(lastMouseX_, lastMouseY_), active);
                 tx += tw;
             }
 
             if (tx + 24.0f <= slot->moveButtonRect.x - 6.0f) {
-                termNewBtnRect_ = { tx + 4.0f, slot->headerRect.y + 4.0f, 22.0f, std::max(18.0f, slot->headerRect.h - 8.0f) };
-                kitui::draw::drawButton(g, theme_, termNewBtnRect_, "+", kitui::ButtonVariant::Secondary, false, true);
+                termNewBtnRect_ = { tx + 4.0f, slot->headerRect.y + 4.0f, 24.0f, std::max(18.0f, slot->headerRect.h - 8.0f) };
+                const bool hov = termNewBtnRect_.contains(lastMouseX_, lastMouseY_);
+                setColor(g, hov ? theme_.surfaceSelected : theme_.badgeBg);
+                g.fillRect(kitui::draw::toIntRect(termNewBtnRect_));
+                kitui::draw::drawRipple(g, theme_, termNewBtnRect_);
+                setColor(g, hov ? theme_.focusRing : theme_.border);
+                g.drawRect(kitui::draw::toIntRect(termNewBtnRect_));
+                const float icoSz = 14.0f;
+                kitui::IconAtlas::instance().draw(
+                    g, kitui::IconId::ToolbarPlus,
+                    termNewBtnRect_.x + (termNewBtnRect_.w - icoSz) * 0.5f,
+                    termNewBtnRect_.y + (termNewBtnRect_.h - icoSz) * 0.5f,
+                    icoSz, theme_.textPrimary
+                );
             }
         }
     } else if (panelId.rfind("panel/ai/", 0) == 0) {
@@ -4344,10 +5049,11 @@ void IdeApp::renderPanelContent(kit2d::Graphics& g, const std::string& panelId, 
                         ? av->displayName()
                         : (av->displayName() + " not installed");
                     const float rightLimit = installed
-                        ? (slot->moveButtonRect.x - 8.0f)
-                        : (slot->moveButtonRect.x - (av->canAutoInstall() ? 168.0f : 80.0f));
+                        ? (slot->moveButtonRect.x - 42.0f)
+                        : (slot->moveButtonRect.x - (av->canAutoInstall() ? 202.0f : 114.0f));
                     const float maxTabW = std::max(88.0f, rightLimit - slot->headerRect.x);
-                    const float tw = std::min(maxTabW, std::max(96.0f, tr.measureWidth(tabLabel, tabFontPx) + 26.0f));
+                    const bool busy = av->isBusy();
+                    const float tw = std::min(maxTabW, std::max(96.0f, tr.measureWidth(tabLabel, tabFontPx) + (busy ? 38.0f : 26.0f)));
                     const kitui::RectF r { slot->headerRect.x, slot->headerRect.y, tw, slot->headerRect.h };
 
                     setColor(g, theme_.background);
@@ -4357,14 +5063,32 @@ void IdeApp::renderPanelContent(kit2d::Graphics& g, const std::string& panelId, 
                     g.fillRect(kitui::draw::toIntRect({ r.x, r.y, 1.0f, r.h + 1.0f }));
                     g.fillRect(kitui::draw::toIntRect({ r.right() - 1.0f, r.y, 1.0f, r.h + 1.0f }));
 
+                    if (busy) {
+                        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()
+                        ).count();
+                        const int phase = static_cast<int>((ms / 130) % 4);
+                        static constexpr float kDx[4] = { 0.0f, 2.5f, 0.0f, -2.5f };
+                        static constexpr float kDy[4] = { -2.5f, 0.0f, 2.5f, 0.0f };
+                        const float scx = r.x + 12.0f;
+                        const float scy = r.centerY();
+                        const auto ac = av->accentColor();
+                        for (int sp = 0; sp < 4; ++sp) {
+                            const int dist = (phase - sp + 4) % 4;
+                            const std::uint8_t al = (dist == 0) ? 255 : ((dist == 1) ? 165 : ((dist == 2) ? 95 : 45));
+                            setColor(g, { ac.r, ac.g, ac.b, al });
+                            g.fillRect(kitui::draw::toIntRect({ scx + kDx[sp] - 1.0f, scy + kDy[sp] - 1.0f, 2.5f, 2.5f }));
+                        }
+                    }
+
                     const kit2d::Color labelCol = installed
                         ? theme_.textPrimary
                         : kit2d::Color { 251, 191, 36, 255 };
                     tr.drawTextFitted(
                         g, tabLabel,
-                        r.x + 12.0f,
+                        r.x + (busy ? 22.0f : 12.0f),
                         r.y + (r.h - tabLineH) * 0.5f,
-                        std::max(20.0f, r.w - 20.0f),
+                        std::max(20.0f, r.w - (busy ? 30.0f : 20.0f)),
                         tabFontPx,
                         labelCol
                     );
@@ -4396,13 +5120,30 @@ void IdeApp::render(kit2d::Graphics& g, int logicalW, int logicalH) {
     const auto& geom = dock_.compute({ 0.0f, 0.0f, static_cast<float>(logicalW), static_cast<float>(logicalH) });
     renderTopBar(g, geom.topBar);
     dock_.renderRails(g, theme_);
-    // Center workspace always fills 100% between the edge rails
+    // Center workspace fills the space next to any docked panels
     renderCenterWorkspace(g, geom.centerArea);
-    // Temporary overlay panels float cleanly ON TOP of Code / Architecture view
-    dock_.renderOpenPanelChrome(g, theme_);
-    if (geom.left.open) renderPanelContent(g, geom.left.activePanelId, geom.left.contentRect);
-    if (geom.right.open) renderPanelContent(g, geom.right.activePanelId, geom.right.contentRect);
-    if (geom.bottom.open) renderPanelContent(g, geom.bottom.activePanelId, geom.bottom.contentRect);
+    // Docked panels (Left) render side-by-side beneath floating overlays
+    dock_.renderDockedChrome(g, theme_);
+    if (geom.left.open && !dock_.isSideOverlay(kitui::DockSide::Left)) {
+        renderPanelContent(g, geom.left.activePanelId, geom.left.contentRect);
+    }
+    if (geom.right.open && !dock_.isSideOverlay(kitui::DockSide::Right)) {
+        renderPanelContent(g, geom.right.activePanelId, geom.right.contentRect);
+    }
+    if (geom.bottom.open && !dock_.isSideOverlay(kitui::DockSide::Bottom)) {
+        renderPanelContent(g, geom.bottom.activePanelId, geom.bottom.contentRect);
+    }
+    // Floating overlay panels (Bottom / Right) draw cleanly ON TOP of both Files and Code/Architecture views
+    dock_.renderOverlayChrome(g, theme_);
+    if (geom.left.open && dock_.isSideOverlay(kitui::DockSide::Left)) {
+        renderPanelContent(g, geom.left.activePanelId, geom.left.contentRect);
+    }
+    if (geom.right.open && dock_.isSideOverlay(kitui::DockSide::Right)) {
+        renderPanelContent(g, geom.right.activePanelId, geom.right.contentRect);
+    }
+    if (geom.bottom.open && dock_.isSideOverlay(kitui::DockSide::Bottom)) {
+        renderPanelContent(g, geom.bottom.activePanelId, geom.bottom.contentRect);
+    }
     dock_.renderOverlays(g, theme_);
     renderMenuDropdown(g, logicalW, logicalH);
     renderOpenProjectModal(g, logicalW, logicalH);
